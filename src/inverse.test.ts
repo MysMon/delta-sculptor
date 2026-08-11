@@ -1,8 +1,8 @@
 import { describe, test, expect } from 'vitest';
 
-import { PatchError } from './errors';
-import { createInversePatch, applyPatchWithInverse } from './inverse';
-import { JsonPatch } from './types';
+import { PatchError } from './errors.js';
+import { createInversePatch, applyPatchWithInverse } from './inverse.js';
+import { JsonPatch } from './types.js';
 
 describe('createInversePatch', () => {
   test('creates inverse for add operation', () => {
@@ -49,22 +49,48 @@ describe('createInversePatch', () => {
     const patch: JsonPatch = [{ op: 'remove', path: '/arr/1', count: 3 }];
 
     const inverse = createInversePatch(original, patch);
-    expect(inverse).toEqual([{ op: 'add', path: '/arr/1', value: [2, 3, 4] }]);
+    expect(inverse).toEqual([
+      { op: 'add', path: '/arr/1', value: [2, 3, 4], count: 3 },
+    ]);
+
+    // Round-trip: applying patch then inverse restores the original
+    const obj = JSON.parse(JSON.stringify(original));
+    applyPatchWithInverse(obj, patch);
+    applyPatchWithInverse(obj, inverse);
+    expect(obj).toEqual(original);
   });
 
   test('creates inverse for array insert operations', () => {
     const original = { arr: [1, 2, 3] };
-    const patch: JsonPatch = [{ op: 'add', path: '/arr/1', value: [4, 5] }];
+    // Batch insert is marked with 'count' (a plain add of an array value
+    // inserts the array itself as a single element per RFC 6902)
+    const patch: JsonPatch = [
+      { op: 'add', path: '/arr/1', value: [4, 5], count: 2 },
+    ];
 
     const inverse = createInversePatch(original, patch);
     expect(inverse).toEqual([{ op: 'remove', path: '/arr/1', count: 2 }]);
+  });
+
+  test('creates inverse for a plain add of an array value', () => {
+    const original = { arr: [1, 2, 3] };
+    const patch: JsonPatch = [{ op: 'add', path: '/arr/1', value: [4, 5] }];
+
+    const inverse = createInversePatch(original, patch);
+    expect(inverse).toEqual([{ op: 'remove', path: '/arr/1' }]);
+
+    const obj = JSON.parse(JSON.stringify(original));
+    applyPatchWithInverse(obj, patch);
+    expect(obj.arr).toEqual([1, [4, 5], 2, 3]);
+    applyPatchWithInverse(obj, inverse);
+    expect(obj).toEqual(original);
   });
 
   test('creates inverse for sequential array operations with optimization', () => {
     const original = { arr: [1, 2, 3, 4, 5] };
     const patch: JsonPatch = [
       { op: 'remove', path: '/arr/1', count: 2 },
-      { op: 'add', path: '/arr/3', value: [2, 3] },
+      { op: 'add', path: '/arr/3', value: [2, 3], count: 2 },
     ];
 
     const inverse = createInversePatch(original, patch, {
@@ -72,8 +98,13 @@ describe('createInversePatch', () => {
     });
     expect(inverse).toEqual([
       { op: 'remove', path: '/arr/3', count: 2 },
-      { op: 'add', path: '/arr/1', value: [2, 3] },
+      { op: 'add', path: '/arr/1', value: [2, 3], count: 2 },
     ]);
+
+    const obj = JSON.parse(JSON.stringify(original));
+    applyPatchWithInverse(obj, patch);
+    applyPatchWithInverse(obj, inverse);
+    expect(obj).toEqual(original);
   });
 
   test('handles complex array transformations', () => {
@@ -130,15 +161,21 @@ describe('createInversePatch', () => {
     const original = { arr: [1, 2, 3, 4, 5] };
     const patch: JsonPatch = [
       { op: 'remove', path: '/arr/1', count: 2 }, // Remove [2, 3]
-      { op: 'add', path: '/arr/1', value: [6, 7, 8] }, // Add [6, 7, 8]
+      { op: 'add', path: '/arr/1', value: [6, 7, 8], count: 3 }, // Add 6, 7, 8
     ];
 
     const inverse = createInversePatch(original, patch);
     // Should generate efficient inverse operations
     expect(inverse).toEqual([
-      { op: 'remove', path: '/arr/1', count: 3 }, // Remove [6, 7, 8]
-      { op: 'add', path: '/arr/1', value: [2, 3] }, // Restore [2, 3]
+      { op: 'remove', path: '/arr/1', count: 3 }, // Remove 6, 7, 8
+      { op: 'add', path: '/arr/1', value: [2, 3], count: 2 }, // Restore 2, 3
     ]);
+
+    const obj = JSON.parse(JSON.stringify(original));
+    applyPatchWithInverse(obj, patch);
+    expect(obj.arr).toEqual([1, 6, 7, 8, 4, 5]);
+    applyPatchWithInverse(obj, inverse);
+    expect(obj).toEqual(original);
   });
 });
 
@@ -204,19 +241,19 @@ describe('applyPatchWithInverse', () => {
     const obj = { arr: [1, 2, 3, 4, 5] };
     const patch: JsonPatch = [
       { op: 'remove', path: '/arr/1', count: 3 },
-      { op: 'add', path: '/arr/1', value: [6, 7, 8] },
+      { op: 'add', path: '/arr/1', value: [6, 7, 8], count: 3 },
     ];
 
-    // With optimization
+    // With optimization: batch (extension) operations
     const inverseOptimized = applyPatchWithInverse(obj, patch, {
       batchArrayOps: true,
     });
     expect(inverseOptimized).toEqual([
       { op: 'remove', path: '/arr/1', count: 3 },
-      { op: 'add', path: '/arr/1', value: [2, 3, 4] },
+      { op: 'add', path: '/arr/1', value: [2, 3, 4], count: 3 },
     ]);
 
-    // Without optimization
+    // Without optimization: plain RFC 6902 operations only
     const objUnopt = { arr: [1, 2, 3, 4, 5] };
     const inverseUnopt = applyPatchWithInverse(objUnopt, patch, {
       batchArrayOps: false,
@@ -225,9 +262,9 @@ describe('applyPatchWithInverse', () => {
       { op: 'remove', path: '/arr/1' },
       { op: 'remove', path: '/arr/1' },
       { op: 'remove', path: '/arr/1' },
-      { op: 'add', path: '/arr/1', value: 4 },
-      { op: 'add', path: '/arr/1', value: 3 },
       { op: 'add', path: '/arr/1', value: 2 },
+      { op: 'add', path: '/arr/2', value: 3 },
+      { op: 'add', path: '/arr/3', value: 4 },
     ]);
 
     // 両方のケースで元の状態に戻ることを確認
@@ -252,8 +289,27 @@ describe('operation validation', () => {
     const original = { a: 1 };
     const patch: JsonPatch = [{ op: 'copy', path: '/b', from: '/a' }];
 
+    // A copy adds a value at 'path', so its inverse removes it
     const inverse = createInversePatch(original, patch);
-    expect(inverse).toEqual([]); // Copy operations don't need inverse
+    expect(inverse).toEqual([{ op: 'remove', path: '/b' }]);
+
+    const obj = { a: 1 };
+    applyPatchWithInverse(obj, patch);
+    expect(obj).toEqual({ a: 1, b: 1 });
+    applyPatchWithInverse(obj, inverse);
+    expect(obj).toEqual(original);
+  });
+
+  test('copy onto an existing object member restores the old value', () => {
+    const original = { a: 1, b: 99 };
+    const patch: JsonPatch = [{ op: 'copy', path: '/b', from: '/a' }];
+
+    const inverse = createInversePatch(original, patch);
+    const obj = { a: 1, b: 99 };
+    applyPatchWithInverse(obj, patch);
+    expect(obj).toEqual({ a: 1, b: 1 });
+    applyPatchWithInverse(obj, inverse);
+    expect(obj).toEqual(original);
   });
 
   test('handles test operation correctly', () => {

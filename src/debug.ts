@@ -2,7 +2,7 @@
  * Debug utilities for Delta Sculptor patch operations
  */
 
-import { JsonPatch } from './types';
+import { JsonPatch } from './types.js';
 
 export interface DebugOptions {
   /** Validate JSON Pointer paths */

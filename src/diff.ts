@@ -1,18 +1,18 @@
-import { diffArrayWithLCS, diffArraySimple } from './diff-utils';
-import { PatchError } from './errors';
-import { JsonPatch } from './types';
-import { escapePointerSegment } from './utils';
-import { deepEqual, detectCircular } from './validate';
+import { diffArrayWithLCS, diffArraySimple } from './diff-utils.js';
+import { PatchError } from './errors.js';
+import { JsonPatch } from './types.js';
+import { escapePointerSegment } from './utils.js';
+import { deepEqual, detectCircular } from './validate.js';
 
 export interface CreateDiffOptions {
   /**
    * Whether to detect and use "move" operations for array elements
-   * Uses an efficient LCS algorithm for optimal move detection
    */
   detectMove?: boolean;
 
   /**
-   * Whether to batch sequential array operations for better performance
+   * Whether to batch sequential array operations into extension
+   * operations (see README: not interoperable with plain RFC 6902)
    */
   batchArrayOps?: boolean;
 
@@ -73,7 +73,8 @@ function handlePrimitiveValues({
   newObj,
   basePath,
 }: HandlePrimitivesArgs): JsonPatch {
-  const path = basePath || '/';
+  // basePath '' is the document root pointer (RFC 6901)
+  const path = basePath;
 
   if (deepEqual(oldObj, newObj)) {
     return [];
@@ -94,6 +95,31 @@ function isObject(obj: any): boolean {
   return obj !== null && typeof obj === 'object';
 }
 
+/**
+ * Iteratively verifies the document is at most `maxDepth` levels deep
+ * (safe for huge documents: no recursion, no argument spreading).
+ */
+function assertDocumentDepth(obj: any, maxDepth: number, path: string): void {
+  const stack: Array<{ value: any; depth: number }> = [
+    { value: obj, depth: 0 },
+  ];
+  while (stack.length > 0) {
+    const { value, depth } = stack.pop()!;
+    if (!isObject(value)) {
+      continue;
+    }
+    const children = Array.isArray(value)
+      ? value
+      : Object.keys(value).map(key => value[key]);
+    if (children.length > 0 && depth >= maxDepth) {
+      throw PatchError.maxDepthExceeded(path, maxDepth);
+    }
+    for (const child of children) {
+      stack.push({ value: child, depth: depth + 1 });
+    }
+  }
+}
+
 function concatPath(basePath: string, key: string | number): string {
   return basePath + '/' + escapePointerSegment(String(key));
 }
@@ -111,6 +137,9 @@ function isNestedObjEqual(
   path: string
 ): boolean {
   if (!isObject(oldVal) || !isObject(newVal)) {
+    return false;
+  }
+  if (Array.isArray(oldVal) !== Array.isArray(newVal)) {
     return false;
   }
 
@@ -150,8 +179,11 @@ function handleObjects({
     maxBatchSize,
   } = params;
   const patch: JsonPatch = [];
-  const oldKeys = Object.keys(oldObj);
-  const newKeys = Object.keys(newObj);
+  // Keys with undefined values are treated as absent (matching
+  // JSON.stringify semantics) — emitting ops for them would produce a
+  // patch the apply side rightly rejects
+  const oldKeys = Object.keys(oldObj).filter(k => oldObj[k] !== undefined);
+  const newKeys = Object.keys(newObj).filter(k => newObj[k] !== undefined);
 
   // Handle removed keys
   for (const key of oldKeys) {
@@ -221,36 +253,34 @@ export function createPatch({
     currentDepth = 0,
   } = params;
 
-  // 深さの検証
-  const effectiveMaxDepth = maxDepth ?? 50;
-  if (currentDepth > effectiveMaxDepth) {
-    throw PatchError.maxDepthExceeded(basePath, effectiveMaxDepth);
+  // 深さの検証（再帰の進行に伴って currentDepth が増える）
+  if (currentDepth > maxDepth) {
+    throw PatchError.maxDepthExceeded(basePath, maxDepth);
   }
 
-  const checkDepth = (obj: any, depth: number): number => {
-    if (depth > effectiveMaxDepth) {
-      throw PatchError.maxDepthExceeded(basePath, effectiveMaxDepth);
-    }
-    if (typeof obj !== 'object' || obj === null) {
-      return depth;
-    }
-    return Math.max(
-      depth,
-      ...Object.values(obj).map(val => checkDepth(val, depth + 1))
-    );
-  };
-
-  checkDepth(oldObj, currentDepth);
-  checkDepth(newObj, currentDepth);
-
-  if (checkCircular) {
-    if (detectCircular(oldObj) || detectCircular(newObj)) {
-      throw PatchError.circularReference(basePath);
+  // ドキュメント全体を走査する検証（深さ・循環参照）はトップレベルで
+  // 一度だけ行えば十分
+  if (currentDepth === 0) {
+    assertDocumentDepth(oldObj, maxDepth, basePath);
+    assertDocumentDepth(newObj, maxDepth, basePath);
+    if (checkCircular) {
+      if (detectCircular(oldObj) || detectCircular(newObj)) {
+        throw PatchError.circularReference(basePath);
+      }
     }
   }
 
   if (!isObject(oldObj) || !isObject(newObj)) {
     return handlePrimitiveValues({ oldObj, newObj, basePath });
+  }
+
+  // 配列とオブジェクトの型変化はキー単位の diff では表現できないため
+  // 全体置換にする
+  if (Array.isArray(oldObj) !== Array.isArray(newObj)) {
+    if (deepEqual(oldObj, newObj)) {
+      return [];
+    }
+    return [{ op: 'replace', path: basePath, value: newObj }];
   }
 
   if (Array.isArray(oldObj) && Array.isArray(newObj)) {
@@ -265,12 +295,11 @@ export function createPatch({
         params: {
           ...params,
           basePath: localBasePath,
-          currentDepth: (params.currentDepth || 0) + 1,
+          currentDepth: currentDepth + 1,
         },
       });
     };
-    const useSimpleDiff = !detectMove;
-    if (useSimpleDiff) {
+    if (!detectMove) {
       return diffArraySimple(
         oldObj,
         newObj,
@@ -285,7 +314,8 @@ export function createPatch({
         batchArrayOps,
         maxBatchSize,
         basePath,
-        checkCircular,
+        // Circular references were already checked once at the top level
+        checkCircular: false,
         detectMove,
         maxDepth,
         currentDepth,
@@ -304,7 +334,7 @@ export function createPatch({
       checkCircular,
       maxBatchSize,
       basePath,
-      currentDepth: currentDepth + 1,
+      currentDepth,
     },
   });
 }

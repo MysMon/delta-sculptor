@@ -1,5 +1,12 @@
-import { PatchError, PatchErrorCode } from './errors';
-import { JsonPatch, JsonPatchOperation, Patchable } from './types';
+import { PatchError, PatchErrorCode } from './errors.js';
+import { JsonPatch, JsonPatchOperation, Patchable } from './types.js';
+import { deepEqual } from './utils.js';
+
+/**
+ * Deep equality comparison (single shared implementation).
+ * Re-exported here for backwards compatibility.
+ */
+export { deepEqual };
 
 /**
  * Type guard for JsonPatchOperation
@@ -15,7 +22,11 @@ function isJsonPatchOperation(op: any): op is JsonPatchOperation {
 }
 
 /**
- * Validates a JSON Pointer according to RFC 6901
+ * Validates a JSON Pointer according to RFC 6901.
+ *
+ * Note: RFC 6901 places no restriction on '%' or control characters in
+ * the JSON string representation of a pointer; only '~' escape sequences
+ * are validated.
  */
 export function validateJsonPointer(pointer: string): void {
   if (typeof pointer !== 'string') {
@@ -27,19 +38,13 @@ export function validateJsonPointer(pointer: string): void {
     return;
   }
 
-  // ルートポインターまたはスラッシュで始まるポインターが必要
   if (!pointer.startsWith('/')) {
     throw PatchError.invalidPointerFormat('Pointer must start with /');
   }
 
-  // スラッシュのみの場合は有効（ドキュメントのルートを参照）
-  if (pointer === '/') {
-    return;
-  }
-
   const segments = pointer.split('/').slice(1);
   for (const segment of segments) {
-    // エスケープシーケンスの検証
+    // エスケープシーケンスの検証: '~' の後は '0' か '1' のみ有効
     let index = segment.indexOf('~');
     while (index !== -1) {
       if (index === segment.length - 1 || !'01'.includes(segment[index + 1])) {
@@ -48,32 +53,6 @@ export function validateJsonPointer(pointer: string): void {
         );
       }
       index = segment.indexOf('~', index + 2);
-    }
-
-    // パーセントエンコーディングの検証
-    // 不完全なパーセントエンコーディングをチェック
-    const percentIndex = segment.indexOf('%');
-    if (percentIndex !== -1) {
-      // %の後に2桁の16進数が続くことを確認
-      if (
-        percentIndex === segment.length - 1 ||
-        percentIndex === segment.length - 2 ||
-        !/^[0-9A-Fa-f]{2}$/.test(segment.substr(percentIndex + 1, 2))
-      ) {
-        throw PatchError.invalidPointerFormat(
-          'Invalid percent encoding in pointer'
-        );
-      }
-    }
-
-    // 制御文字の検証（RFC 6901では制御文字は許可されない）
-    for (let i = 0; i < segment.length; i++) {
-      const code = segment.charCodeAt(i);
-      if ((code <= 0x1f && code !== 0x09) || code === 0x7f) {
-        throw PatchError.invalidPointerFormat(
-          'Invalid control characters in pointer'
-        );
-      }
     }
   }
 }
@@ -99,6 +78,31 @@ export function deepClone<T>(obj: T, seen = new WeakMap<object, any>()): T {
     if (existing) {
       return existing;
     }
+  }
+
+  // Preserve built-in objects with internal state (a naive property
+  // copy would keep the prototype but lose the actual data)
+  if (obj instanceof Date) {
+    return new Date(obj.getTime()) as unknown as T;
+  }
+  if (obj instanceof RegExp) {
+    return new RegExp(obj.source, obj.flags) as unknown as T;
+  }
+  if (obj instanceof Map) {
+    const result = new Map();
+    seen.set(obj as object, result);
+    for (const [key, value] of obj) {
+      result.set(deepClone(key, seen), deepClone(value, seen));
+    }
+    return result as unknown as T;
+  }
+  if (obj instanceof Set) {
+    const result = new Set();
+    seen.set(obj as object, result);
+    for (const value of obj) {
+      result.add(deepClone(value, seen));
+    }
+    return result as unknown as T;
   }
 
   // Create new instance
@@ -175,58 +179,6 @@ export function validateMaxDepth(
 }
 
 /**
- * Deep equality comparison
- */
-export function deepEqual(a: any, b: any, seen = new WeakMap()): boolean {
-  // Handle primitive types and null/undefined
-  if (a === b) {
-    return true;
-  }
-
-  if (
-    a === null ||
-    b === null ||
-    typeof a !== 'object' ||
-    typeof b !== 'object'
-  ) {
-    return false;
-  }
-
-  // Handle arrays
-  if (Array.isArray(a)) {
-    if (!Array.isArray(b) || a.length !== b.length) {
-      return false;
-    }
-    return a.every((item, index) => deepEqual(item, b[index], seen));
-  }
-
-  // Handle circular references
-  if (seen.has(a)) {
-    return seen.get(a) === b;
-  }
-  seen.set(a, b);
-
-  // Compare object properties
-  const keysA = Object.keys(a);
-  const keysB = Object.keys(b);
-
-  if (keysA.length !== keysB.length) {
-    seen.delete(a);
-    return false;
-  }
-
-  const result = keysA.every(key => {
-    if (!keysB.includes(key)) {
-      return false;
-    }
-    return deepEqual(a[key], b[key], seen);
-  });
-
-  seen.delete(a);
-  return result;
-}
-
-/**
  * Validates a patch operation
  */
 function validateOperation(op: JsonPatchOperation): void {
@@ -237,16 +189,16 @@ function validateOperation(op: JsonPatchOperation): void {
     );
   }
 
-  if (!op.path && op.op !== 'test') {
+  // The empty string is the valid root pointer, so only reject
+  // missing/non-string paths
+  if (typeof op.path !== 'string') {
     throw new PatchError(
       PatchErrorCode.MISSING_REQUIRED_FIELD,
       `${op.op} operation must have a "path" field`
     );
   }
 
-  if (op.path) {
-    validateJsonPointer(op.path);
-  }
+  validateJsonPointer(op.path);
 
   switch (op.op) {
     case 'add':
@@ -262,18 +214,49 @@ function validateOperation(op: JsonPatchOperation): void {
 
     case 'move':
     case 'copy':
-      if (!op.from) {
+      if (typeof op.from !== 'string') {
         throw new PatchError(
           PatchErrorCode.MISSING_REQUIRED_FIELD,
           `${op.op} operation must have a "from" field`
         );
       }
       validateJsonPointer(op.from);
+      if (op.op === 'move' && op.path.startsWith(op.from + '/')) {
+        throw new PatchError(
+          PatchErrorCode.INVALID_OPERATION,
+          `'move' operation: 'from' path cannot be a prefix of 'path'`
+        );
+      }
       break;
 
     case 'remove':
       // Remove operation only needs a path, which we've already validated
       break;
+  }
+
+  // Batch extension marker validation
+  if (op.count !== undefined) {
+    if (op.op !== 'add' && op.op !== 'remove') {
+      throw new PatchError(
+        PatchErrorCode.INVALID_OPERATION,
+        `'count' is only supported on batch 'add' and 'remove' operations`
+      );
+    }
+    if (!Number.isInteger(op.count) || op.count < 1) {
+      throw new PatchError(
+        PatchErrorCode.INVALID_OPERATION,
+        `'count' must be a positive integer`
+      );
+    }
+    if (
+      op.op === 'add' &&
+      (!Array.isArray(op.value) || op.value.length !== op.count)
+    ) {
+      throw new PatchError(
+        PatchErrorCode.INVALID_OPERATION,
+        `batch 'add' requires 'value' to be an array whose length equals 'count'`
+      );
+    }
   }
 }
 
@@ -288,21 +271,9 @@ export function validatePatch(patch: JsonPatch): void {
     );
   }
 
-  const seenPaths = new Set<string>();
   patch.forEach((op, index) => {
     try {
       validateOperation(op);
-
-      // Check for duplicate paths in sequential operations
-      if (op.path && (op.op === 'remove' || op.op === 'replace')) {
-        if (seenPaths.has(op.path)) {
-          throw new PatchError(
-            PatchErrorCode.INVALID_OPERATION,
-            `Duplicate path "${op.path}" in sequential operations`
-          );
-        }
-        seenPaths.add(op.path);
-      }
     } catch (error) {
       throw new PatchError(
         error instanceof PatchError

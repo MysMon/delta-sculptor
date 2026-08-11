@@ -1,7 +1,7 @@
 import { describe, test, expect } from 'vitest';
 
-import { PatchError } from './errors';
-import { JsonPatch } from './types';
+import { PatchError } from './errors.js';
+import { JsonPatch } from './types.js';
 import {
   validateJsonPointer,
   detectCircular,
@@ -9,7 +9,7 @@ import {
   deepEqual,
   deepClone,
   validatePatch,
-} from './validate';
+} from './validate.js';
 
 describe('validateJsonPointer', () => {
   test('validates valid pointers', () => {

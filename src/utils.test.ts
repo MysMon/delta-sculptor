@@ -8,7 +8,7 @@ import {
   setValueByPointer,
   removeValueByPointer,
   buildPointer,
-} from './utils';
+} from './utils.js';
 
 describe('JSON Pointer utils', () => {
   describe('escapePointerSegment', () => {
@@ -220,7 +220,8 @@ describe('JSON Pointer utils', () => {
 
   describe('buildPointer', () => {
     it('builds pointer strings correctly', () => {
-      expect(buildPointer([])).toBe('/');
+      // The root pointer is the empty string per RFC 6901
+      expect(buildPointer([])).toBe('');
       expect(buildPointer(['foo'])).toBe('/foo');
       expect(buildPointer(['foo', 'bar'])).toBe('/foo/bar');
       expect(buildPointer(['foo', '0', 'bar'])).toBe('/foo/0/bar');

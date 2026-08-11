@@ -1,90 +1,42 @@
 /**
- * LCS (Longest Common Subsequence) implementation with memoization
+ * LCS (Longest Common Subsequence) implementation
  */
 
-import { deepEqual } from './utils';
-
-interface LCSResult {
-  indices: number[];
-  length: number;
-}
-
-type Memoized<T> = {
-  get: (key: string) => T | undefined;
-  set: (key: string, value: T) => void;
-  clear: () => void;
-};
+import { deepEqual } from './utils.js';
 
 /**
- * Creates a memoized cache with a specified maximum size
- * Optimized LRU implementation using access counters instead of timestamps
+ * Upper bound on the DP matrix size (cells) for LCS computation.
+ * Above this, callers should fall back to a positional diff to avoid
+ * excessive memory use (the matrix is O(n*m)).
  */
-function createMemoCache<T>(maxSize: number = 1000): Memoized<T> {
-  const cache = new Map<string, { value: T; accessCount: number }>();
-  let globalAccessCounter = 0;
-  let cleanupCounter = 0;
-
-  return {
-    get: (key: string) => {
-      const entry = cache.get(key);
-      if (entry) {
-        entry.accessCount = ++globalAccessCounter;
-        return entry.value;
-      }
-      return undefined;
-    },
-    set: (key: string, value: T) => {
-      if (cache.size >= maxSize) {
-        cleanupCounter++;
-        if (cleanupCounter >= 100) {
-          cleanupCounter = 0;
-          // Remove least recently used entries
-          const entries = Array.from(cache.entries());
-          entries.sort((a, b) => a[1].accessCount - b[1].accessCount);
-          const removeCount = Math.floor(entries.length / 2);
-          for (let i = 0; i < removeCount; i++) {
-            cache.delete(entries[i][0]);
-          }
-        } else {
-          // Just remove oldest entry
-          const firstKey = cache.keys().next();
-          if (!firstKey.done) {
-            cache.delete(firstKey.value);
-          }
-        }
-      }
-      cache.set(key, { value, accessCount: ++globalAccessCounter });
-    },
-    clear: () => {
-      cache.clear();
-      cleanupCounter = 0;
-      globalAccessCounter = 0;
-    },
-  };
-}
-
-// Global LCS cache
-const lcsCache = createMemoCache<LCSResult>();
+export const LCS_SIZE_LIMIT = 1_000_000;
 
 /**
- * Computes the longest common subsequence between two arrays
- * Optimized with comparison caching but maintains algorithmic correctness
+ * Returns true when the pair of arrays is small enough for LCS diffing.
  */
-export function findLCS<T>(arr1: T[], arr2: T[]): number[] {
+export function canUseLCS(
+  a: readonly unknown[],
+  b: readonly unknown[]
+): boolean {
+  return (a.length + 1) * (b.length + 1) <= LCS_SIZE_LIMIT;
+}
+
+/**
+ * Computes the longest common subsequence between two arrays and returns
+ * the matched index pairs [indexInArr1, indexInArr2], in ascending order.
+ *
+ * Elements are compared with deepEqual, memoized per call so each (i, j)
+ * pair is compared at most once.
+ */
+export function findLCSPairs<T>(arr1: T[], arr2: T[]): Array<[number, number]> {
   if (arr1.length === 0 || arr2.length === 0) {
     return [];
   }
 
-  const key = getLCSCacheKey(arr1, arr2);
-  const cached = lcsCache.get(key);
-  if (cached) {
-    return cached.indices;
-  }
-
-  // Build comparison cache to avoid duplicate deepEqual calls
-  const comparisonCache = new Map<string, boolean>();
+  // Memoize comparisons to avoid duplicate deepEqual calls
+  const comparisonCache = new Map<number, boolean>();
   const getComparison = (i: number, j: number): boolean => {
-    const key = `${i}:${j}`;
+    const key = i * arr2.length + j;
     let result = comparisonCache.get(key);
     if (result === undefined) {
       result = deepEqual(arr1[i], arr2[j]);
@@ -93,7 +45,7 @@ export function findLCS<T>(arr1: T[], arr2: T[]): number[] {
     return result;
   };
 
-  // Build LCS matrix with comparison caching
+  // Build LCS length matrix
   const matrix: number[][] = Array(arr1.length + 1)
     .fill(0)
     .map(() => Array(arr2.length + 1).fill(0));
@@ -108,14 +60,14 @@ export function findLCS<T>(arr1: T[], arr2: T[]): number[] {
     }
   }
 
-  // Backtrack to find indices - reuse comparison cache
-  const result: number[] = [];
+  // Backtrack to find matched pairs
+  const pairs: Array<[number, number]> = [];
   let i = arr1.length;
   let j = arr2.length;
 
   while (i > 0 && j > 0) {
     if (getComparison(i - 1, j - 1)) {
-      result.unshift(i - 1);
+      pairs.unshift([i - 1, j - 1]);
       i--;
       j--;
     } else if (matrix[i - 1][j] > matrix[i][j - 1]) {
@@ -125,100 +77,25 @@ export function findLCS<T>(arr1: T[], arr2: T[]): number[] {
     }
   }
 
-  // Cache the result
-  const lcsResult = {
-    indices: result,
-    length: matrix[arr1.length][arr2.length],
-  };
-  lcsCache.set(key, lcsResult);
-
-  return result;
+  return pairs;
 }
 
 /**
- * Creates a cache key for LCS operations
- * Optimized with numeric hashing instead of string concatenation
+ * Computes the longest common subsequence between two arrays, returning
+ * the matched indices of the first array.
  */
-function getLCSCacheKey<T>(arr1: T[], arr2: T[]): string {
-  const hash1 = hashArrayFast(arr1);
-  const hash2 = hashArrayFast(arr2);
-  return `${arr1.length}:${arr2.length}:${hash1}:${hash2}`;
+export function findLCS<T>(arr1: T[], arr2: T[]): number[] {
+  return findLCSPairs(arr1, arr2).map(([i]) => i);
 }
 
 /**
- * Fast numeric hash function using bit operations
- */
-function hashArrayFast<T>(arr: T[]): number {
-  if (arr.length === 0) return 0;
-
-  let hash = 0;
-  const samplePoints = Math.min(10, arr.length);
-  const step = Math.max(1, Math.floor(arr.length / samplePoints));
-
-  for (let i = 0; i < arr.length; i += step) {
-    const valueHash = hashValueFast(arr[i]);
-    // Mix bits using multiplication and XOR
-    hash = ((hash << 5) - hash + valueHash) | 0; // |0 ensures 32-bit integer
-  }
-
-  // Include last element if not already sampled
-  if (arr.length > 1 && (arr.length - 1) % step !== 0) {
-    const valueHash = hashValueFast(arr[arr.length - 1]);
-    hash = ((hash << 5) - hash + valueHash) | 0;
-  }
-
-  return hash >>> 0; // Convert to unsigned 32-bit integer
-}
-
-/**
- * Fast numeric hash for individual values
- */
-function hashValueFast(value: any): number {
-  if (value === null) return 1;
-  if (value === undefined) return 0;
-
-  if (typeof value === 'object') {
-    if (Array.isArray(value)) {
-      return (value.length * 2654435761) >>> 0; // Large prime multiplier
-    }
-    if (value.id !== undefined) {
-      return hashValueFast(value.id) * 3;
-    }
-    if (value.key !== undefined) {
-      return hashValueFast(value.key) * 5;
-    }
-    return (Object.keys(value).length * 2654435761) >>> 0;
-  }
-
-  switch (typeof value) {
-    case 'number':
-      // Handle both integers and floats
-      return Math.abs(value * 2654435761) >>> 0;
-    case 'boolean':
-      return value ? 1231 : 1237; // Common hash codes for booleans
-    case 'string':
-      return stringHashFast(value);
-    default:
-      return stringHashFast(String(value));
-  }
-}
-
-/**
- * Fast string hash using djb2 algorithm
- */
-function stringHashFast(str: string): number {
-  let hash = 5381;
-  for (let i = 0; i < str.length; i++) {
-    hash = ((hash << 5) + hash + str.charCodeAt(i)) | 0;
-  }
-  return hash >>> 0;
-}
-
-/**
- * Clears the LCS cache
+ * Previously cleared a module-level LCS result cache. That cache was
+ * removed because its lossy, sampling-based keys could return results
+ * for the wrong array pair; findLCS is now pure.
+ * @deprecated No longer needed; kept for backwards compatibility.
  */
 export function clearLCSCache(): void {
-  lcsCache.clear();
+  // Intentionally a no-op
 }
 
 /**
@@ -228,21 +105,6 @@ export function getArraySimilarity<T>(arr1: T[], arr2: T[]): number {
   if (arr1.length === 0 && arr2.length === 0) return 1;
   if (arr1.length === 0 || arr2.length === 0) return 0;
 
-  const key = getLCSCacheKey(arr1, arr2);
-  const cached = lcsCache.get(key);
-
-  if (cached) {
-    return cached.length / Math.max(arr1.length, arr2.length);
-  }
-
-  const lcs = findLCS(arr1, arr2);
-  const similarity = lcs.length / Math.max(arr1.length, arr2.length);
-
-  // キャッシュに結果を保存
-  lcsCache.set(key, {
-    indices: lcs,
-    length: lcs.length,
-  });
-
-  return similarity;
+  const lcs = findLCSPairs(arr1, arr2);
+  return lcs.length / Math.max(arr1.length, arr2.length);
 }

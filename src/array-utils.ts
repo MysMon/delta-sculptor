@@ -1,13 +1,13 @@
-import { PatchError, PatchErrorCode } from './errors';
+import { PatchError, PatchErrorCode } from './errors.js';
 import {
   JsonPatch,
   BatchAddOperation,
   BatchRemoveOperation,
   ArrayOperation,
-} from './types';
-import { deepEqual, validateArrayIndex } from './utils';
+} from './types.js';
+import { deepEqual, validateArrayIndex } from './utils.js';
 
-function buildArrayPath(basePath: string, index: number): string {
+function buildArrayPath(basePath: string, index: number | string): string {
   return basePath === '' ? `/${index}` : `${basePath}/${index}`;
 }
 
@@ -70,118 +70,79 @@ export function toJsonPatch(
 export { validateArrayIndex };
 
 /**
- * Generates array operations that transform source array into target array
- * Optimized with single-pass mapping and efficient data structures
+ * Generates array operations that transform the source array into the
+ * target array.
+ *
+ * The operations are constructed against a live simulation of the array,
+ * so each operation's indices are valid at its own point in the sequence
+ * (applying the returned operations one by one reproduces `newArr`
+ * exactly, including with duplicate and object-valued elements).
+ *
+ * When `detectMove` is true, elements that exist in both arrays are
+ * repositioned with 'move' operations instead of remove/add pairs.
  */
 export function generateArrayOperations(
   oldArr: unknown[],
-  newArr: unknown[]
+  newArr: unknown[],
+  detectMove = true
 ): ArrayOperation[] {
-  let operations: ArrayOperation[] = [];
-  const valueToNewIndex = new Map<unknown, number>();
-  const valueToOldIndex = new Map<unknown, number>();
+  const operations: ArrayOperation[] = [];
+  const sim = [...oldArr];
 
-  // Single pass to build both maps - optimized iteration
-  for (let i = 0; i < Math.max(oldArr.length, newArr.length); i++) {
-    if (i < newArr.length) {
-      valueToNewIndex.set(newArr[i], i);
+  // Fix up positions left to right: after step p, sim[0..p] equals
+  // newArr[0..p].
+  for (let p = 0; p < newArr.length; p++) {
+    if (p < sim.length && deepEqual(sim[p], newArr[p])) {
+      continue;
     }
-    if (i < oldArr.length) {
-      valueToOldIndex.set(oldArr[i], i);
-    }
-  }
 
-  // 作業用の配列を準備
-  const result = [...oldArr];
-
-  // 移動と削除の計画を作成
-  const moves: { value: unknown; from: number; to: number }[] = [];
-  const removes: number[] = [];
-
-  // 新しい配列の順序で処理を計画
-  for (let i = 0; i < result.length; i++) {
-    const value = result[i];
-    if (!valueToNewIndex.has(value)) {
-      // 削除対象
-      removes.push(i);
-    } else {
-      const targetIndex = valueToNewIndex.get(value)!;
-      if (i !== targetIndex) {
-        moves.push({ value, from: i, to: targetIndex });
+    // Look for the needed value later in the working array
+    let q = -1;
+    if (detectMove) {
+      for (let k = p + 1; k < sim.length; k++) {
+        if (deepEqual(sim[k], newArr[p])) {
+          q = k;
+          break;
+        }
       }
     }
-  }
 
-  // 削除は後ろから実行して、インデックスのずれを防ぐ
-  removes.reverse().forEach(index => {
-    operations.push({
-      type: 'remove',
-      index,
-      count: 1,
-    });
-    result.splice(index, 1);
-  });
-
-  // 移動の依存関係を考慮して順序を最適化 - simplified comparator
-  moves.sort((a, b) => {
-    // Use single expression for better performance
-    return a.to - b.to || b.from - a.from;
-  });
-
-  // 移動を実行
-  for (const move of moves) {
-    const currentIndex = result.indexOf(move.value);
-    if (currentIndex !== -1 && currentIndex !== move.to) {
-      operations.push({
-        type: 'move',
-        from: currentIndex,
-        index: move.to,
-      });
-      const [movedValue] = result.splice(currentIndex, 1);
-      result.splice(move.to, 0, movedValue);
+    if (q !== -1) {
+      operations.push({ type: 'move', from: q, index: p });
+      const [moved] = sim.splice(q, 1);
+      sim.splice(p, 0, moved);
+    } else {
+      operations.push({ type: 'add', index: p, value: newArr[p] });
+      sim.splice(p, 0, newArr[p]);
     }
   }
 
-  // 追加操作を実行 - avoid array.filter and indexOf for better performance
-  for (let i = 0; i < newArr.length; i++) {
-    const value = newArr[i];
-    if (!valueToOldIndex.has(value)) {
-      operations.push({
-        type: 'add',
-        index: i,
-        value,
-      });
-      result.splice(i, 0, value);
-    }
+  // Everything beyond the target length is surplus
+  while (sim.length > newArr.length) {
+    operations.push({ type: 'remove', index: newArr.length, count: 1 });
+    sim.splice(newArr.length, 1);
   }
 
-  // 結果を検証 - 個別操作を生成するように変更
-  if (!deepEqual(result, newArr)) {
-    operations = [];
-    // 古い要素を後ろから削除
+  // The simulation should equal the target by construction; if it ever
+  // does not, fall back to a full rewrite, which is always correct.
+  if (!deepEqual(sim, newArr)) {
+    const fallback: ArrayOperation[] = [];
     for (let i = oldArr.length - 1; i >= 0; i--) {
-      operations.push({
-        type: 'remove',
-        index: i,
-        count: 1,
-      });
+      fallback.push({ type: 'remove', index: i, count: 1 });
     }
-    // 新しい要素を前から追加
     newArr.forEach((value, i) => {
-      operations.push({
-        type: 'add',
-        index: i,
-        value,
-      });
+      fallback.push({ type: 'add', index: i, value });
     });
+    return fallback;
   }
 
   return operations;
 }
 
 /**
- * Optimizes array operations by detecting moves and combining operations
- * Enhanced move detection with value matching
+ * Optimizes array operations by converting remove/add pairs with equal
+ * values into moves. Operates on operation lists where removes carry
+ * their removed value.
  */
 export function optimizeArrayOperations(
   operations: ArrayOperation[]
@@ -196,10 +157,16 @@ export function optimizeArrayOperations(
     if (current.type === 'remove' && i + 1 < operations.length) {
       let foundMove = false;
 
-      // Search for a matching add operation within a reasonable window
+      // Search for a matching add operation within a reasonable window.
+      // A remove without a recorded value must never match an add of
+      // undefined — that pairing would fabricate a bogus move.
       for (let j = i + 1; j < Math.min(i + 5, operations.length); j++) {
         const addOp = operations[j];
-        if (addOp.type === 'add' && deepEqual(current.value, addOp.value)) {
+        if (
+          addOp.type === 'add' &&
+          current.value !== undefined &&
+          deepEqual(current.value, addOp.value)
+        ) {
           // Found a matching add - convert to move
           optimized.push({
             type: 'move',
@@ -230,9 +197,16 @@ export function optimizeArrayOperations(
 
 export type BatchedOperation = BatchAddOperation | BatchRemoveOperation;
 
+/**
+ * Converts a sequence of array operations into JSON Patch operations,
+ * merging runs of adjacent adds/removes into batch operations.
+ *
+ * Batch operations are a delta-sculptor extension to RFC 6902: batch adds
+ * carry `count === value.length`, batch removes carry `count`. See README.
+ */
 export function batchArrayOperations(
   operations: ArrayOperation[],
-  maxBatchSize: number = 10
+  maxBatchSize: number = 100
 ): JsonPatch {
   const result: JsonPatch = [];
   let i = 0;
@@ -241,7 +215,7 @@ export function batchArrayOperations(
     const current = operations[i];
 
     if (current.type === 'add') {
-      // 連続するadd操作を収集
+      // Collect consecutive adds at consecutive indices
       const values = [current.value];
       let j = i + 1;
 
@@ -260,40 +234,55 @@ export function batchArrayOperations(
           op: 'add',
           path: `/${current.index}`, // Path is the starting index
           value: values, // Value is the array of items to add
+          count: values.length, // Marks this as a batch insert
         });
-      } else if (values.length === 1) {
+      } else {
         result.push({
           op: 'add',
           path: `/${current.index}`,
           value: values[0],
         });
       }
-      // If values.length is 0 (should not happen if current.type is 'add'), nothing is pushed.
 
       i = j;
       continue;
     }
 
     if (current.type === 'remove') {
-      // 連続するremove操作を収集
+      // Collect consecutive removes: either repeated removes at the same
+      // index (each shifting the next element into place) or removes at
+      // descending indices.
       let count = current.count || 1;
+      let descendingIndex = current.index;
+      let pattern: 'same' | 'desc' | null = null;
       let j = i + 1;
 
-      while (
-        j < operations.length &&
-        operations[j].type === 'remove' &&
-        (operations[j].index === current.index - count ||
-          operations[j].index === current.index) &&
-        count < maxBatchSize
-      ) {
-        count += operations[j].count || 1;
+      while (j < operations.length && count < maxBatchSize) {
+        const next = operations[j];
+        if (next.type !== 'remove') break;
+
+        if (
+          (pattern === null || pattern === 'same') &&
+          next.index === current.index
+        ) {
+          pattern = 'same';
+        } else if (
+          (pattern === null || pattern === 'desc') &&
+          next.index === descendingIndex - 1
+        ) {
+          pattern = 'desc';
+          descendingIndex = next.index;
+        } else {
+          break;
+        }
+        count += next.count || 1;
         j++;
       }
 
-      // 単一の削除操作として出力
+      const startIndex = pattern === 'desc' ? descendingIndex : current.index;
       result.push({
         op: 'remove',
-        path: `/${current.index - count + 1}`,
+        path: `/${startIndex}`,
         ...(count > 1 ? { count } : {}),
       });
 
@@ -326,23 +315,10 @@ export function optimizeJsonPatch(patch: JsonPatch): JsonPatch {
   return toJsonPatch(optimizedOps, { basePath: '' });
 }
 
-// Cache for path parsing to avoid repeated string operations
-const pathIndexCache = new Map<string, number>();
-
 function getIndexFromPath(path: string): number {
-  const cached = pathIndexCache.get(path);
-  if (cached !== undefined) return cached;
-
   const lastSlashIndex = path.lastIndexOf('/');
   const indexStr = path.slice(lastSlashIndex + 1);
-  const index = parseInt(indexStr, 10);
-
-  // Cache the result if cache isn't too large
-  if (pathIndexCache.size < 500) {
-    pathIndexCache.set(path, index);
-  }
-
-  return index;
+  return parseInt(indexStr, 10);
 }
 
 function convertJsonPatchToArrayOps(patch: JsonPatch): ArrayOperation[] {
@@ -426,13 +402,16 @@ export function isArrayPath(path: string): boolean {
 }
 
 /**
- * Splits batched array operations into individual operations
+ * Splits batched (extension) array operations into individual
+ * RFC 6902-compliant operations. Standard operations pass through
+ * unchanged; a plain 'add' whose value happens to be an array is NOT
+ * expanded (only batch adds marked with 'count' are).
  */
 export function expandArrayOperations(patch: JsonPatch): JsonPatch {
   const expanded: JsonPatch = [];
 
   for (const op of patch) {
-    if (op.op === 'remove' && 'count' in op && typeof op.count === 'number') {
+    if (op.op === 'remove' && typeof op.count === 'number' && op.count > 1) {
       // Expand batch remove into individual removes
       const arrayPath = getArrayPath(op.path);
       if (!arrayPath) {
@@ -449,32 +428,37 @@ export function expandArrayOperations(patch: JsonPatch): JsonPatch {
           path: `${basePath}/${startIndex}`,
         });
       }
-    } else if (op.op === 'add' && 'value' in op) {
-      const value = op.value;
-      if (Array.isArray(value)) {
-        // Expand batch add into individual adds
-        const arrayPath = getArrayPath(op.path);
-        if (!arrayPath) {
-          expanded.push(op);
-          continue;
+    } else if (
+      op.op === 'add' &&
+      typeof op.count === 'number' &&
+      Array.isArray(op.value)
+    ) {
+      // Expand batch add into individual adds
+      const arrayPath = getArrayPath(op.path);
+      if (!arrayPath) {
+        expanded.push(op);
+        continue;
+      }
+
+      const { basePath, index } = arrayPath;
+      if (index === '-') {
+        // Sequential appends preserve order
+        for (const item of op.value) {
+          expanded.push({ op: 'add', path: `${basePath}/-`, value: item });
         }
-
-        const { basePath, index } = arrayPath;
-        const startIndex =
-          index === '-'
-            ? Infinity // Will be converted to actual index when applying
-            : parseInt(index, 10);
-
-        value.forEach((item, i) => {
+      } else {
+        const startIndex = parseInt(index, 10);
+        op.value.forEach((item, i) => {
           expanded.push({
             op: 'add',
             path: `${basePath}/${startIndex + i}`,
             value: item,
           });
         });
-      } else {
-        expanded.push(op);
       }
+    } else if (op.op === 'remove' && typeof op.count === 'number') {
+      // count === 1: equivalent to a standard remove
+      expanded.push({ op: 'remove', path: op.path });
     } else {
       expanded.push(op);
     }

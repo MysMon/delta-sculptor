@@ -108,8 +108,135 @@ export interface BenchmarkResult<T = any> {
   sampleCount: number;
 }
 
+/** State captured before the operation runs, used to close out a measurement */
+interface MeasurementContext {
+  iterations: number;
+  includeMemory: boolean;
+  calculateOps: boolean;
+  memoryBefore?: MemoryUsage;
+  detailedTiming?: DetailedTiming;
+  startTime: number;
+}
+
+function toError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+/**
+ * Detects a promise (or any thenable) without inspecting the function that
+ * produced it: a plain function returning a promise is just as async as an
+ * `async function`.
+ */
+function isThenable<T>(value: unknown): value is Promise<T> {
+  return (
+    value instanceof Promise ||
+    (typeof value === 'object' &&
+      value !== null &&
+      typeof (value as { then?: unknown }).then === 'function')
+  );
+}
+
+function readMemoryUsage(): MemoryUsage | undefined {
+  if (typeof process === 'undefined' || !process.memoryUsage) {
+    return undefined;
+  }
+  const memUsage = process.memoryUsage();
+  return {
+    heapUsed: memUsage.heapUsed,
+    heapTotal: memUsage.heapTotal,
+    external: memUsage.external,
+    rss: memUsage.rss,
+  };
+}
+
+/**
+ * Captures the pre-operation state and starts the clock. The caller must
+ * invoke the operation immediately afterwards so the first invocation is
+ * part of the measured window.
+ */
+function beginMeasurement(options: PerformanceOptions): MeasurementContext {
+  const includeMemory = options.includeMemory || false;
+  const context: MeasurementContext = {
+    iterations: options.iterations || 1,
+    includeMemory,
+    calculateOps: options.calculateOpsPerSecond || false,
+    memoryBefore: includeMemory ? readMemoryUsage() : undefined,
+    detailedTiming: options.includeDetailedTiming
+      ? {
+          startTime: Date.now(),
+          endTime: 0,
+          hrStartTime:
+            typeof process !== 'undefined' && process.hrtime
+              ? process.hrtime()
+              : [0, 0],
+          hrEndTime: [0, 0],
+        }
+      : undefined,
+    startTime: 0,
+  };
+
+  context.startTime = performance.now();
+  return context;
+}
+
+/** Stops the clock and assembles the result of a measurement */
+function finishMeasurement<T>(
+  context: MeasurementContext,
+  result: T | undefined,
+  error: Error | undefined
+): PerformanceResult<T> {
+  const duration = performance.now() - context.startTime;
+  const success = error === undefined;
+
+  // Detailed timing completion
+  if (context.detailedTiming) {
+    context.detailedTiming.endTime = Date.now();
+    if (typeof process !== 'undefined' && process.hrtime) {
+      context.detailedTiming.hrEndTime = process.hrtime();
+    }
+  }
+
+  // Memory measurement after
+  const memoryAfter = context.includeMemory ? readMemoryUsage() : undefined;
+
+  // Calculate ops per second
+  let opsPerSecond: number | undefined;
+  if (context.calculateOps && success && duration > 0) {
+    opsPerSecond = (context.iterations / duration) * 1000;
+  }
+
+  const performanceResult: PerformanceResult<T> = {
+    result: result as T,
+    duration,
+    success,
+    error,
+    totalIterations: success ? context.iterations : undefined,
+    opsPerSecond,
+    detailedTiming: context.detailedTiming,
+  };
+
+  // Add memory usage delta if available
+  const memoryBefore = context.memoryBefore;
+  if (memoryBefore && memoryAfter) {
+    performanceResult.memoryUsage = {
+      heapUsed: memoryAfter.heapUsed - memoryBefore.heapUsed,
+      heapTotal: memoryAfter.heapTotal - memoryBefore.heapTotal,
+      external: memoryAfter.external - memoryBefore.external,
+      rss: memoryAfter.rss - memoryBefore.rss,
+    };
+  }
+
+  return performanceResult;
+}
+
 /**
  * Measures the performance of an operation
+ *
+ * The operation is invoked exactly `options.iterations` times (plus any
+ * requested warmup iterations): the first invocation both decides whether the
+ * operation is synchronous or asynchronous and counts as the first measured
+ * iteration, so side effects are never triggered more often than reported.
+ *
  * @param operation The operation to measure
  * @param options Performance measurement options
  * @returns Performance metrics and operation result
@@ -139,123 +266,66 @@ export function measurePerformance<T>(
     global.gc();
   }
 
-  // Check if operation is async by testing the operation type
-  let isAsync = false;
-  try {
-    const testResult = operation();
-    isAsync = testResult instanceof Promise;
+  const context = beginMeasurement(options);
 
-    if (isAsync) {
-      return measureAsync(operation as () => Promise<T>, options);
-    }
-  } catch {
-    // If the operation throws an error, we'll handle it in sync mode
+  // The first invocation is the measured one; its result tells us which path
+  // to continue on, so the operation is never run just to probe it.
+  let firstInvocation: T | Promise<T>;
+  try {
+    firstInvocation = operation();
+  } catch (err) {
+    return finishMeasurement<T>(context, undefined, toError(err));
   }
 
-  return measureSync(operation as () => T, options);
+  if (isThenable<T>(firstInvocation)) {
+    return completeAsync(
+      operation as () => Promise<T>,
+      firstInvocation,
+      context
+    );
+  }
+
+  return completeSync(operation as () => T, firstInvocation, context);
 }
 
-function measureSync<T>(
+function completeSync<T>(
   operation: () => T,
-  options: PerformanceOptions
+  firstResult: T,
+  context: MeasurementContext
 ): PerformanceResult<T> {
-  const iterations = options.iterations || 1;
-  const includeMemory = options.includeMemory || false;
-  const calculateOps = options.calculateOpsPerSecond || false;
-  const includeDetailedTiming = options.includeDetailedTiming || false;
-
-  let result: T;
-  let memoryBefore: MemoryUsage | undefined;
-  let memoryAfter: MemoryUsage | undefined;
-  let detailedTiming: DetailedTiming | undefined;
-  let error: Error | undefined;
-  let success = true;
-
-  // Memory measurement before
-  if (includeMemory && typeof process !== 'undefined' && process.memoryUsage) {
-    const memUsage = process.memoryUsage();
-    memoryBefore = {
-      heapUsed: memUsage.heapUsed,
-      heapTotal: memUsage.heapTotal,
-      external: memUsage.external,
-      rss: memUsage.rss,
-    };
-  }
-
-  // Detailed timing setup
-  if (includeDetailedTiming) {
-    detailedTiming = {
-      startTime: Date.now(),
-      endTime: 0,
-      hrStartTime:
-        typeof process !== 'undefined' && process.hrtime
-          ? process.hrtime()
-          : [0, 0],
-      hrEndTime: [0, 0],
-    };
-  }
-
-  const startTime = performance.now();
+  let result = firstResult;
 
   try {
-    // Run iterations
-    for (let i = 0; i < iterations; i++) {
+    // The first iteration already ran
+    for (let i = 1; i < context.iterations; i++) {
       result = operation();
     }
   } catch (err) {
-    error = err instanceof Error ? err : new Error(String(err));
-    success = false;
+    return finishMeasurement<T>(context, result, toError(err));
   }
 
-  const endTime = performance.now();
-  const duration = endTime - startTime;
+  return finishMeasurement<T>(context, result, undefined);
+}
 
-  // Detailed timing completion
-  if (includeDetailedTiming && detailedTiming) {
-    detailedTiming.endTime = Date.now();
-    if (typeof process !== 'undefined' && process.hrtime) {
-      detailedTiming.hrEndTime = process.hrtime();
+async function completeAsync<T>(
+  operation: () => Promise<T>,
+  firstInvocation: Promise<T>,
+  context: MeasurementContext
+): Promise<PerformanceResult<T>> {
+  let result: T | undefined;
+
+  try {
+    // Await the invocation that was already started rather than making a
+    // fresh call
+    result = await firstInvocation;
+    for (let i = 1; i < context.iterations; i++) {
+      result = await operation();
     }
+  } catch (err) {
+    return finishMeasurement<T>(context, result, toError(err));
   }
 
-  // Memory measurement after
-  if (includeMemory && typeof process !== 'undefined' && process.memoryUsage) {
-    const memUsage = process.memoryUsage();
-    memoryAfter = {
-      heapUsed: memUsage.heapUsed,
-      heapTotal: memUsage.heapTotal,
-      external: memUsage.external,
-      rss: memUsage.rss,
-    };
-  }
-
-  // Calculate ops per second
-  let opsPerSecond: number | undefined;
-  if (calculateOps && success && duration > 0) {
-    opsPerSecond = (iterations / duration) * 1000;
-  }
-
-  const performanceResult: PerformanceResult<T> = {
-    result: result!,
-    duration,
-    success,
-    error,
-    totalIterations: success ? iterations : undefined,
-    opsPerSecond,
-    detailedTiming,
-  };
-
-  // Add memory usage delta if available
-  if (memoryBefore && memoryAfter) {
-    performanceResult.memoryUsage = {
-      heapUsed: memoryAfter.heapUsed - memoryBefore.heapUsed,
-      heapTotal: memoryAfter.heapTotal - memoryBefore.heapTotal,
-      external: memoryAfter.external - memoryBefore.external,
-      rss: memoryAfter.rss - memoryBefore.rss,
-    };
-  }
-
-  return performanceResult;
+  return finishMeasurement<T>(context, result, undefined);
 }
 
 /**
@@ -353,21 +423,38 @@ function calculateStats(samples: number[]): BenchmarkStats {
   const n = samples.length;
   const mean = samples.reduce((sum, val) => sum + val, 0) / n;
 
-  // Calculate standard deviation
-  const variance =
-    samples.reduce((sum, val) => sum + Math.pow(val - mean, 2), 0) / (n - 1);
-  const stdDev = Math.sqrt(variance);
-
   // Percentiles
   const median = getPercentile(sorted, 0.5);
   const p95 = getPercentile(sorted, 0.95);
   const p99 = getPercentile(sorted, 0.99);
 
+  // A single sample has no dispersion: the sample variance divides by n - 1,
+  // which would make stdDev and everything derived from it NaN. Report zero
+  // spread instead, mirroring the empty-samples guard above.
+  if (n < 2) {
+    return {
+      mean,
+      median,
+      stdDev: 0,
+      min: sorted[0],
+      max: sorted[n - 1],
+      p95,
+      p99,
+      cv: 0,
+      marginOfError: 0,
+    };
+  }
+
+  // Calculate standard deviation
+  const variance =
+    samples.reduce((sum, val) => sum + Math.pow(val - mean, 2), 0) / (n - 1);
+  const stdDev = Math.sqrt(variance);
+
   // Coefficient of variation
   const cv = mean > 0 ? stdDev / mean : 0;
 
-  // Margin of error (95% confidence interval)
-  const marginOfError = (1.96 * stdDev) / Math.sqrt(n) / mean;
+  // Margin of error (95% confidence interval), relative to the mean
+  const marginOfError = mean > 0 ? (1.96 * stdDev) / Math.sqrt(n) / mean : 0;
 
   return {
     mean,
@@ -483,107 +570,4 @@ export function createPerformanceReport(
   }
 
   return report;
-}
-
-async function measureAsync<T>(
-  operation: () => Promise<T>,
-  options: PerformanceOptions
-): Promise<PerformanceResult<T>> {
-  const iterations = options.iterations || 1;
-  const includeMemory = options.includeMemory || false;
-  const calculateOps = options.calculateOpsPerSecond || false;
-  const includeDetailedTiming = options.includeDetailedTiming || false;
-
-  let result: T;
-  let memoryBefore: MemoryUsage | undefined;
-  let memoryAfter: MemoryUsage | undefined;
-  let detailedTiming: DetailedTiming | undefined;
-  let error: Error | undefined;
-  let success = true;
-
-  // Memory measurement before
-  if (includeMemory && typeof process !== 'undefined' && process.memoryUsage) {
-    const memUsage = process.memoryUsage();
-    memoryBefore = {
-      heapUsed: memUsage.heapUsed,
-      heapTotal: memUsage.heapTotal,
-      external: memUsage.external,
-      rss: memUsage.rss,
-    };
-  }
-
-  // Detailed timing setup
-  if (includeDetailedTiming) {
-    detailedTiming = {
-      startTime: Date.now(),
-      endTime: 0,
-      hrStartTime:
-        typeof process !== 'undefined' && process.hrtime
-          ? process.hrtime()
-          : [0, 0],
-      hrEndTime: [0, 0],
-    };
-  }
-
-  const startTime = performance.now();
-
-  try {
-    // Run iterations
-    for (let i = 0; i < iterations; i++) {
-      result = await operation();
-    }
-  } catch (err) {
-    error = err instanceof Error ? err : new Error(String(err));
-    success = false;
-  }
-
-  const endTime = performance.now();
-  const duration = endTime - startTime;
-
-  // Detailed timing completion
-  if (includeDetailedTiming && detailedTiming) {
-    detailedTiming.endTime = Date.now();
-    if (typeof process !== 'undefined' && process.hrtime) {
-      detailedTiming.hrEndTime = process.hrtime();
-    }
-  }
-
-  // Memory measurement after
-  if (includeMemory && typeof process !== 'undefined' && process.memoryUsage) {
-    const memUsage = process.memoryUsage();
-    memoryAfter = {
-      heapUsed: memUsage.heapUsed,
-      heapTotal: memUsage.heapTotal,
-      external: memUsage.external,
-      rss: memUsage.rss,
-    };
-  }
-
-  // Calculate ops per second
-  let opsPerSecond: number | undefined;
-  if (calculateOps && success && duration > 0) {
-    opsPerSecond = (iterations / duration) * 1000;
-  }
-
-  const performanceResult: PerformanceResult<T> = {
-    result: result!,
-    duration,
-    success,
-    error,
-    totalIterations: success ? iterations : undefined,
-    opsPerSecond,
-    detailedTiming,
-  };
-
-  // Add memory usage delta if available
-  if (memoryBefore && memoryAfter) {
-    performanceResult.memoryUsage = {
-      heapUsed: memoryAfter.heapUsed - memoryBefore.heapUsed,
-      heapTotal: memoryAfter.heapTotal - memoryBefore.heapTotal,
-      external: memoryAfter.external - memoryBefore.external,
-      rss: memoryAfter.rss - memoryBefore.rss,
-    };
-  }
-
-  return performanceResult;
 }

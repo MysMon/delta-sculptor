@@ -2,11 +2,11 @@ import {
   generateArrayOperations,
   batchArrayOperations,
   toJsonPatch,
-  optimizeJsonPatch,
-} from './array-utils';
-import { PatchError } from './errors';
-import type { JsonPatch } from './types'; // Ensure JsonPatch is imported
-import { detectCircular, deepEqual } from './validate';
+} from './array-utils.js';
+import { PatchError } from './errors.js';
+import { canUseLCS } from './lcs.js';
+import type { JsonPatch } from './types.js';
+import { detectCircular, deepEqual } from './validate.js';
 
 interface DiffArrayOptions {
   checkCircular?: boolean;
@@ -19,7 +19,37 @@ interface DiffArrayOptions {
 }
 
 /**
- * Generate a diff for arrays using LCS for optimal move detection
+ * Returns true when the two equal-length arrays differ only "in place":
+ * no differing element of one array deep-equals an element elsewhere in
+ * the other, so move detection cannot help and a positional diff (which
+ * can recurse into changed elements) produces the best patch.
+ */
+function isInPlaceChange(oldArr: any[], newArr: any[]): boolean {
+  if (oldArr.length !== newArr.length) {
+    return false;
+  }
+  for (let i = 0; i < oldArr.length; i++) {
+    if (deepEqual(oldArr[i], newArr[i])) {
+      continue;
+    }
+    for (let k = 0; k < oldArr.length; k++) {
+      if (k !== i && deepEqual(newArr[i], oldArr[k])) {
+        return false;
+      }
+      if (k !== i && deepEqual(oldArr[i], newArr[k])) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Generate a diff for arrays with move detection.
+ *
+ * Operation indices are sequentially consistent: each operation's indices
+ * are correct at its own position in the patch, so applying the patch
+ * operation by operation reproduces the target array exactly.
  */
 export function diffArrayWithLCS(
   oldArr: any[],
@@ -39,50 +69,69 @@ export function diffArrayWithLCS(
     throw PatchError.circularReference(basePath);
   }
 
-  // シンプルな変更の場合はdiffArraySimpleを使用
-  const isSimpleChange =
-    oldArr.length === newArr.length &&
-    oldArr.length <= 3 &&
-    oldArr.filter((v, i) => !deepEqual(v, newArr[i])).length === 1;
-
-  if (isSimpleChange) {
-    return diffArraySimple(oldArr, newArr, { basePath }, recursiveDiffFn);
+  if (deepEqual(oldArr, newArr)) {
+    return [];
   }
 
-  // 複雑な変換の場合は最適化された操作を使用
-  const operations = generateArrayOperations(oldArr, newArr);
+  // Very large array pairs skip move detection entirely to bound memory;
+  // positional changes (no reordering involved) diff better element by
+  // element, which also allows recursing into changed objects.
+  if (!canUseLCS(oldArr, newArr) || isInPlaceChange(oldArr, newArr)) {
+    return diffArraySimple(
+      oldArr,
+      newArr,
+      { basePath, batchArrayOps, maxBatchSize },
+      recursiveDiffFn
+    );
+  }
+
+  const operations = generateArrayOperations(oldArr, newArr, true);
 
   let patch: JsonPatch;
   if (batchArrayOps) {
     patch = batchArrayOperations(operations, maxBatchSize);
   } else {
     patch = toJsonPatch(operations, { basePath: '' });
-    patch = optimizeJsonPatch(patch);
   }
 
   // Add base path to all operations
+  if (basePath === '') {
+    return patch;
+  }
   return patch.map(op => ({
     ...op,
     path: basePath + op.path,
-    ...(op.from ? { from: basePath + op.from } : {}),
+    ...(op.from !== undefined ? { from: basePath + op.from } : {}),
   }));
 }
 
 /**
- * Simple array diffing without move detection
- * Used when move detection is disabled
+ * Simple positional array diffing without move detection.
  */
 export function diffArraySimple(
   oldArr: any[],
   newArr: any[],
-  params: { basePath?: string; batchArrayOps?: boolean } = {},
+  params: {
+    basePath?: string;
+    batchArrayOps?: boolean;
+    maxBatchSize?: number;
+  } = {},
   recursiveDiffFn?: (oldItem: any, newItem: any, itemPath: string) => JsonPatch
 ): JsonPatch {
-  const { basePath = '', batchArrayOps = false } = params;
+  const { basePath = '', batchArrayOps = false, maxBatchSize = 100 } = params;
   const patch: JsonPatch = [];
   const oldLen = oldArr.length;
   const newLen = newArr.length;
   const minLen = Math.min(oldLen, newLen);
+
+  const canRecurse = (a: any, b: any): boolean =>
+    recursiveDiffFn !== undefined &&
+    typeof a === 'object' &&
+    a !== null &&
+    typeof b === 'object' &&
+    b !== null &&
+    !Array.isArray(a) &&
+    !Array.isArray(b);
 
   if (batchArrayOps) {
     for (let i = 0; i < minLen; i++) {
@@ -91,87 +140,101 @@ export function diffArraySimple(
       }
 
       const currentPath = `${basePath}/${i}`;
-      if (
-        recursiveDiffFn &&
-        typeof oldArr[i] === 'object' &&
-        oldArr[i] !== null &&
-        typeof newArr[i] === 'object' &&
-        newArr[i] !== null &&
-        !Array.isArray(oldArr[i]) &&
-        !Array.isArray(newArr[i])
-      ) {
-        patch.push(...recursiveDiffFn(oldArr[i], newArr[i], currentPath));
+      if (canRecurse(oldArr[i], newArr[i])) {
+        patch.push(...recursiveDiffFn!(oldArr[i], newArr[i], currentPath));
         continue;
       }
 
-      // Start of a differing block
+      // Find the end of the differing block
       let j = i;
       while (j < minLen) {
         if (deepEqual(oldArr[j], newArr[j])) {
           break; // End of block if elements are equal
         }
-        // Check if the differing element should be handled by recursion
-        if (
-          recursiveDiffFn &&
-          typeof oldArr[j] === 'object' &&
-          oldArr[j] !== null &&
-          typeof newArr[j] === 'object' &&
-          newArr[j] !== null &&
-          !Array.isArray(oldArr[j]) &&
-          !Array.isArray(newArr[j])
-        ) {
+        if (canRecurse(oldArr[j], newArr[j])) {
           break; // End of block if an element needs recursive diffing
         }
         j++;
       }
 
       const diffBlockLength = j - i;
-      if (diffBlockLength > 0) {
+      if (diffBlockLength === 1) {
         patch.push({
-          op: 'remove',
+          op: 'replace',
           path: `${basePath}/${i}`,
-          count: diffBlockLength,
+          value: newArr[i],
         });
-        const valuesToAdd = newArr.slice(i, j);
-        patch.push({
-          op: 'add',
-          path: `${basePath}/${i}`,
-          value: valuesToAdd.length === 1 ? valuesToAdd[0] : valuesToAdd,
-        });
+      } else if (diffBlockLength > 1) {
+        // Emit the block in chunks of at most maxBatchSize. Each chunk's
+        // remove+add leaves the chunk's positions final, so the next
+        // chunk starts right after it.
+        for (let c = i; c < j; c += maxBatchSize) {
+          const chunkEnd = Math.min(c + maxBatchSize, j);
+          const chunkLength = chunkEnd - c;
+          patch.push({
+            op: 'remove',
+            path: `${basePath}/${c}`,
+            ...(chunkLength > 1 ? { count: chunkLength } : {}),
+          });
+          const valuesToAdd = newArr.slice(c, chunkEnd);
+          if (valuesToAdd.length === 1) {
+            patch.push({
+              op: 'add',
+              path: `${basePath}/${c}`,
+              value: valuesToAdd[0],
+            });
+          } else {
+            patch.push({
+              op: 'add',
+              path: `${basePath}/${c}`,
+              value: valuesToAdd,
+              count: valuesToAdd.length,
+            });
+          }
+        }
       }
       i = j - 1; // Continue iteration after the processed block
     }
 
     // Handle trailing elements
     if (newLen > oldLen) {
-      const addedValues = newArr.slice(oldLen);
-      patch.push({
-        op: 'add',
-        path: `${basePath}/${oldLen}`,
-        value: addedValues.length === 1 ? addedValues[0] : addedValues,
-      });
+      for (let c = oldLen; c < newLen; c += maxBatchSize) {
+        const chunkEnd = Math.min(c + maxBatchSize, newLen);
+        const addedValues = newArr.slice(c, chunkEnd);
+        if (addedValues.length === 1) {
+          patch.push({
+            op: 'add',
+            path: `${basePath}/${c}`,
+            value: addedValues[0],
+          });
+        } else {
+          patch.push({
+            op: 'add',
+            path: `${basePath}/${c}`,
+            value: addedValues,
+            count: addedValues.length,
+          });
+        }
+      }
     } else if (oldLen > newLen) {
-      patch.push({
-        op: 'remove',
-        path: `${basePath}/${newLen}`,
-        count: oldLen - newLen,
-      });
+      // Repeated removes at the same index; chunked by maxBatchSize
+      let remaining = oldLen - newLen;
+      while (remaining > 0) {
+        const chunk = Math.min(remaining, maxBatchSize);
+        patch.push({
+          op: 'remove',
+          path: `${basePath}/${newLen}`,
+          ...(chunk > 1 ? { count: chunk } : {}),
+        });
+        remaining -= chunk;
+      }
     }
   } else {
-    // Original logic for batchArrayOps = false
     for (let i = 0; i < minLen; i++) {
       if (!deepEqual(oldArr[i], newArr[i])) {
         const currentPath = `${basePath}/${i}`;
-        if (
-          recursiveDiffFn &&
-          typeof oldArr[i] === 'object' &&
-          oldArr[i] !== null &&
-          typeof newArr[i] === 'object' &&
-          newArr[i] !== null &&
-          !Array.isArray(oldArr[i]) &&
-          !Array.isArray(newArr[i])
-        ) {
-          patch.push(...recursiveDiffFn(oldArr[i], newArr[i], currentPath));
+        if (canRecurse(oldArr[i], newArr[i])) {
+          patch.push(...recursiveDiffFn!(oldArr[i], newArr[i], currentPath));
         } else {
           patch.push({
             op: 'replace',
