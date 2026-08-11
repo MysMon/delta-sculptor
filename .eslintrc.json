@@ -5,7 +5,8 @@
     "project": [
       "./tsconfig.json",
       "./tsconfig.vitest.json",
-      "./tsconfig.build.json"
+      "./tsconfig.build.json",
+      "./tsconfig.build.cjs.json"
     ],
     "ecmaVersion": 2020,
     "sourceType": "module",
@@ -69,7 +70,8 @@
         "project": [
           "./tsconfig.json",
           "./tsconfig.vitest.json",
-          "./tsconfig.build.json"
+          "./tsconfig.build.json",
+          "./tsconfig.build.cjs.json"
         ],
         "alwaysTryTypes": true,
         "moduleDirectory": ["src", "node_modules"]

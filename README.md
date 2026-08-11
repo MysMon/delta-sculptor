@@ -1,6 +1,8 @@
 # Delta Sculptor
 
-A robust TypeScript implementation of JSON Patch ([RFC 6902](https://tools.ietf.org/html/rfc6902)) with additional features for efficient diffing, patching, and patch inversion.
+[![CI](https://github.com/MysMon/delta-sculptor/actions/workflows/ci.yml/badge.svg)](https://github.com/MysMon/delta-sculptor/actions/workflows/ci.yml)
+
+A robust TypeScript implementation of JSON Patch ([RFC 6902](https://www.rfc-editor.org/rfc/rfc6902)) and JSON Pointer ([RFC 6901](https://www.rfc-editor.org/rfc/rfc6901)) with efficient diffing, move detection, inverse patches, and atomic rollback.
 
 ## Warning
 
@@ -8,15 +10,14 @@ This repository is an alpha release. It is not yet ready for production use. Ple
 
 ## Features
 
-- 🔄 Full JSON Patch (RFC 6902) compliance
-- 🔍 Efficient diff generation with move detection
-- 🔒 Immutable operations support
-- ↩️ Inverse patch generation for undo operations
-- 🎯 Targeted array operations with LCS algorithm
-- 💪 Strong TypeScript types
-- 🛡️ Comprehensive error handling
-- 🔍 Circular reference detection
-- ⏮️ Automatic rollback on failed patches
+- 🔄 **RFC 6902-compliant by default** — verified against the RFC's Appendix A test cases
+- 🔍 **Efficient diff generation** — similarity-based array diffing with optional `move` detection, verified by construction (every generated patch is simulated against the target before being returned)
+- 🧊 **Immutable application** — `applyPatchImmutable` never touches the input, and supports every root operation including type changes
+- ↩️ **Inverse patches** — generate an undo patch, with or without applying
+- ⏮️ **Atomic rollback** — `applyPatchWithRollback` restores the exact original state on failure
+- 📦 **Opt-in batch extension** — compact `remove`+`count` / batch `add` operations for large array edits (clearly marked, convertible back to plain RFC 6902)
+- 💪 **Strong TypeScript types**, dual ESM/CJS packaging, zero runtime dependencies
+- 🛡️ **Robust by design** — strict JSON Pointer validation, circular-reference detection, prototype-pollution-safe (`__proto__` never leaks into the prototype chain)
 
 ## Installation
 
@@ -28,7 +29,11 @@ yarn add delta-sculptor
 pnpm add delta-sculptor
 ```
 
+Works with both `import` (ESM) and `require` (CommonJS).
+
 ## Usage
+
+Every capability is available two ways: as static methods on the `DeltaSculptor` class, or as standalone tree-shakeable functions (`import { createPatch, applyPatch } from 'delta-sculptor'`).
 
 ### Basic Example
 
@@ -46,90 +51,54 @@ console.log(patch);
 //   { op: 'add', path: '/c', value: 4 }
 // ]
 
-// Apply the patch
+// Apply the patch (in place)
 DeltaSculptor.applyPatch(oldObj, patch);
 console.log(oldObj); // { a: 1, b: 3, c: 4 }
 ```
 
-### Advanced Array Operations
+### Move Detection
 
-The library provides sophisticated array handling capabilities designed to generate efficient and safe patches:
+With `detectMove: true`, elements that exist in both arrays are repositioned with RFC 6902 `move` operations instead of being removed and re-added:
 
 ```typescript
-// Move Detection
-const oldArray = [1, 2, 3, 4];
-const newArray = [4, 2, 3, 1];
-
-const patch = DeltaSculptor.createPatch(oldArray, newArray, {
+const patch = DeltaSculptor.createPatch([1, 2, 3, 4], [4, 2, 3, 1], {
   detectMove: true,
 });
 console.log(patch);
 // [
-//   { op: 'move', from: '/3', path: '/0' },
-//   { op: 'move', from: '/0', path: '/3' }
+//   { op: 'move', path: '/0', from: '/3' },
+//   { op: 'move', path: '/1', from: '/2' },
+//   { op: 'move', path: '/2', from: '/3' }
 // ]
+```
 
-// Batch Operations
-const source = [1, 2, 3, 4, 5];
-const target = [1, 6, 7, 8, 5];
+Move operations are standard RFC 6902 — patches generated with `detectMove` remain interoperable with any compliant implementation.
 
-const patch = DeltaSculptor.createPatch(source, target, {
+### Batch Array Operations (extension, opt-in)
+
+For large array edits, `batchArrayOps: true` produces compact extension operations:
+
+```typescript
+const patch = DeltaSculptor.createPatch([1, 2, 3, 4, 5], [1, 6, 7, 8, 5], {
   batchArrayOps: true,
-  maxBatchSize: 5, // Optional limit on batch size (experimental)
 });
 console.log(patch);
 // [
 //   { op: 'remove', path: '/1', count: 3 },
-//   { op: 'add', path: '/1', value: [6, 7, 8] }
-// ]
-
-// Complex Array Transformations
-const oldArray = ['a', 'b', 'c', 'd', 'e'];
-const newArray = ['e', 'c', 'x', 'y', 'b'];
-
-const patch = DeltaSculptor.createPatch(oldArray, newArray, {
-  detectMove: true,
-  batchArrayOps: true,
-});
-console.log(patch);
-// [
-//   { op: 'move', from: '/4', path: '/0' }, // Move 'e' to front
-//   { op: 'move', from: '/2', path: '/1' }, // Move 'c' after 'e'
-//   { op: 'remove', path: '/2', count: 2 }, // Remove 'd' and original position of 'b'
-//   { op: 'add', path: '/2', value: ['x', 'y'] }, // Add new elements
-//   { op: 'move', from: '/1', path: '/4' } // Move 'b' to end
+//   { op: 'add', path: '/1', value: [6, 7, 8], count: 3 }
 // ]
 ```
 
-#### Array Operation Features
-
-- **Intelligent Move Detection**
-
-  - Automatically detects element movements within arrays
-  - Converts remove+add pairs into efficient move operations
-  - Handles multiple moves with optimal sequencing
-  - Preserves array element identity
-
-- **Batch Operations**
-
-  - Combines sequential operations for efficiency:
-    - Multiple removes become a single remove with count
-    - Sequential adds become a single add with array value
-  - Configurable batch sizes for fine-grained control
-  - Automatic optimization of operation sequences
-
-- **Safety and Validation**
-
-  - Array index bounds checking
-  - Path validation for array operations
-  - Circular reference detection in arrays
-  - Automatic rollback on failed array operations
-
-- **Operation Optimization**
-  - LCS (Longest Common Subsequence) algorithm for minimal diffs
-  - Smart grouping of array operations
-  - Efficient handling of large array transformations
-  - Memory-efficient batch processing
+> **⚠️ Interoperability note**: `count` is a delta-sculptor extension to RFC 6902.
+>
+> - A `remove` with `count: n` removes `n` consecutive elements.
+> - An `add` with `count: n` splices the `n` elements of `value` into the array. The `count` marker is what distinguishes a batch insert from a standard `add` whose value happens to be an array (which inserts the array itself as a single element, per RFC 6902 Appendix A.16).
+> - Only this library understands `count`. Don't send batched patches to other RFC 6902 implementations — either generate patches without `batchArrayOps` (the default), or convert them with `expandArrayOperations`:
+>
+> ```typescript
+> import { expandArrayOperations } from 'delta-sculptor';
+> const rfcPatch = expandArrayOperations(batchedPatch); // plain RFC 6902 ops
+> ```
 
 ### Immutable Operations
 
@@ -142,6 +111,19 @@ console.log(original); // { a: 1, b: { c: 2 } }
 console.log(result); // { a: 1, b: { c: 3 } }
 ```
 
+`applyPatchImmutable` also supports **root operations with type changes**, which in-place application cannot express:
+
+```typescript
+const doc = { a: 1 };
+const next = DeltaSculptor.applyPatchImmutable(doc, [
+  { op: 'replace', path: '', value: [1, 2, 3] },
+]);
+console.log(next); // [1, 2, 3]
+console.log(doc); // { a: 1 } — untouched
+```
+
+(In-place `applyPatch` supports root `add`/`replace` only when the new value has the same container type — an object root can be replaced by another object, an array root by another array. Type changes throw a descriptive error pointing you to `applyPatchImmutable`.)
+
 ### Inverse Patch Generation
 
 ```typescript
@@ -153,11 +135,18 @@ const patch = [
 
 const inversePatch = DeltaSculptor.applyPatchWithInverse(obj, patch);
 console.log(obj); // { a: 3 }
+console.log(inversePatch);
+// [
+//   { op: 'add', path: '/b', value: 2 },
+//   { op: 'replace', path: '/a', value: 1 }
+// ]
 
-// Undo changes by applying inverse patch
-DeltaSculptor.applyPatch(obj, inversePatch);
+// Undo changes by applying the inverse patch
+DeltaSculptor.applyInversePatch(obj, inversePatch);
 console.log(obj); // { a: 1, b: 2 }
 ```
+
+Inverse generation handles the tricky cases correctly: `copy` inverts to a `remove`, an `add`/`copy`/`move` that overwrites an existing object member restores the overwritten value, and batch operations invert to batch operations (or to plain RFC 6902 operations with `batchArrayOps: false`).
 
 ### Safe Patching with Rollback
 
@@ -171,9 +160,13 @@ const patch = [
 try {
   DeltaSculptor.applyPatchWithRollback(obj, patch);
 } catch (error) {
-  console.log(obj); // { a: 1 } - Original state is preserved
+  console.log(obj); // { a: 1 } — original state is fully restored
 }
 ```
+
+Rollback restores the exact original state — including removed keys, array lengths, and nested structures.
+
+Note: plain `applyPatch` follows RFC 6902 sequential semantics and is **not** atomic; if an operation fails, earlier operations remain applied. Use `applyPatchWithRollback` or `tryApplyPatch` when you need all-or-nothing behavior.
 
 ### Safe Patching with `tryApplyPatch`
 
@@ -206,32 +199,38 @@ const forwardPatch: JsonPatch = [
 
 // Create an inverse patch without modifying originalDoc
 const inversePatch = DeltaSculptor.createInversePatch(originalDoc, forwardPatch);
-console.log('Original document:', originalDoc); // { x: 10, y: 20 }
-console.log('Forward patch:', forwardPatch);
-console.log('Inverse patch:', inversePatch);
-// Example: inversePatch might be:
+console.log(originalDoc); // { x: 10, y: 20 } — untouched
+console.log(inversePatch);
 // [
-//   { op: 'replace', path: '/x', value: 10 },
-//   { op: 'remove', path: '/z' }
+//   { op: 'remove', path: '/z' },
+//   { op: 'replace', path: '/x', value: 10 }
 // ]
-
-// Later, if forwardPatch was applied to some state...
-// let currentState = { ...originalDoc };
-// DeltaSculptor.applyPatch(currentState, forwardPatch); // currentState is now { x: 100, y: 20, z: 300 }
-// DeltaSculptor.applyPatch(currentState, inversePatch); // currentState is now { x: 10, y: 20 }
 ```
 
-### Performance Monitoring
+### Typed Error Handling
 
-Monitor patch operation performance for optimization:
+All failures throw `PatchError` with a machine-readable `code`:
+
+```typescript
+import { DeltaSculptor, PatchError, PatchErrorCode } from 'delta-sculptor';
+
+try {
+  DeltaSculptor.applyPatch({ a: 1 }, [{ op: 'remove', path: '/b' }]);
+} catch (error) {
+  if (error instanceof PatchError) {
+    console.log(error.code); // 'PATH_NOT_FOUND'
+    console.log(error.path); // '/b'
+  }
+}
+```
+
+Codes include `INVALID_POINTER`, `PATH_NOT_FOUND`, `TEST_OPERATION_FAILED`, `ARRAY_INDEX_ERROR`, `TYPE_MISMATCH`, `CIRCULAR_REFERENCE`, `MAX_DEPTH_EXCEEDED`, and more.
+
+### Performance Monitoring
 
 ```typescript
 import { DeltaSculptor } from 'delta-sculptor';
 
-const largeObj = { /* large object */ };
-const patch = [/* patch operations */];
-
-// Measure performance
 const result = DeltaSculptor.measurePerformance(
   () => DeltaSculptor.applyPatch(largeObj, patch),
   { includeMemory: true }
@@ -239,109 +238,107 @@ const result = DeltaSculptor.measurePerformance(
 
 console.log(`Operation took ${result.duration}ms`);
 console.log(`Memory usage: ${result.memoryUsage?.heapUsed} bytes`);
-console.log(`Operations per second: ${result.opsPerSecond}`);
 ```
 
 ### Debugging Support
 
-Debug patch operations with detailed information:
-
 ```typescript
 import { DeltaSculptor } from 'delta-sculptor';
 
-const patch = [
-  { op: 'replace', path: '/a', value: 3 },
-  { op: 'add', path: '/b/c', value: 4 },
-];
-
-// Debug patch
 const debugInfo = DeltaSculptor.debugPatch(patch, {
   validatePaths: true,
   analyzeComplexity: true,
 });
 
-console.log('Patch analysis:', debugInfo.analysis);
-console.log('Potential issues:', debugInfo.warnings);
-console.log('Complexity score:', debugInfo.complexity);
+console.log(debugInfo.analysis); // operation counts, paths, depth, ...
+console.log(debugInfo.warnings); // potential issues
+console.log(debugInfo.complexity); // heuristic complexity score
 ```
 
 ## API Reference
 
-### DeltaSculptor
+### `createPatch(oldObj, newObj, options?): JsonPatch`
 
-#### `createPatch(oldObj: any, newObj: any, options?: CreateDiffOptions): JsonPatch`
+Generates a JSON Patch that transforms `oldObj` into `newObj`. Also available as `DeltaSculptor.createPatch`.
 
-Generates a JSON Patch that transforms `oldObj` into `newObj`.
+Options (`CreateDiffOptions`):
 
-Options:
+| Option | Default | Description |
+| --- | --- | --- |
+| `detectMove` | `false` | Represent array element reordering with RFC 6902 `move` operations |
+| `batchArrayOps` | `false` | Emit compact batch extension operations (`count` marker; see interoperability note) |
+| `maxBatchSize` | `100` | Maximum elements per batch operation |
+| `maxDepth` | `50` | Maximum document depth (throws `MAX_DEPTH_EXCEEDED` beyond it) |
+| `checkCircular` | `true` | Detect circular references before diffing |
 
-- `detectMove?: boolean` - Enable move operation detection
-- `batchArrayOps?: boolean` - Batch sequential array operations
-- `maxBatchSize?: number` - Maximum number of sequential array operations to batch when `batchArrayOps` is true. Defaults to `100`.
-- `maxDepth?: number` - Maximum recursion depth
-- `checkCircular?: boolean` - Enable or disable circular reference detection during diff creation. Defaults to `true`.
+Guarantee: for JSON-serializable inputs, `applyPatch(oldObj, createPatch(oldObj, newObj))` always reproduces `newObj` (property-tested across all option combinations).
 
-#### `applyPatch(target: any, patch: JsonPatch, options?: PatchOptions): void`
+### `applyPatch(target, patch, options?): void`
 
-Applies a patch to the target object, modifying it in place.
+Applies a patch to the target, mutating it in place. Sequential, not atomic (per RFC 6902 semantics); see `applyPatchWithRollback` for atomicity. Root `add`/`replace` require the same container type in place.
 
-#### `applyPatchImmutable<T>(target: T, patch: JsonPatch, options?: PatchOptions): T`
+Options (`PatchOptions`): `validate` (default `true`), `checkCircular` (default `true`), `maxDepth` (default `100`).
 
-Applies a patch and returns a new object, leaving the original unchanged.
+### `applyPatchImmutable<T>(target, patch, options?): T`
 
-#### `applyPatchWithRollback<T extends object>(target: T, patch: JsonPatch, options?: PatchOptions): void`
+Applies a patch and returns a new document, leaving the original unchanged. Fully supports root operations, including type changes.
 
-Applies a patch with automatic rollback on failure.
+### `applyPatchWithRollback(target, patch, options?): void`
 
-#### `applyPatchWithInverse(obj: any, patch: JsonPatch, options?: InversePatchOptions): JsonPatch`
+Applies a patch atomically: on any failure the target is restored to its exact original state and the error is rethrown.
 
-Applies a patch and returns an inverse patch that can undo the changes.
+### `tryApplyPatch<T>(target, patch, options?): PatchResult<T>`
 
-#### `tryApplyPatch<T>(target: T, patch: JsonPatch, options?: PatchOptions): PatchResult<T>`
+Never throws. Returns `{ result, success, appliedPatch?, error? }`; on failure `result` is the untouched original.
 
-Safely validates and applies a patch, returning a result object.
-The result object contains `result`, `success`, `appliedPatch` (if successful), and `error` (if failed).
+### `applyPatchWithInverse(target, patch, options?): JsonPatch`
 
-#### `applyInversePatch<T>(target: T, inversePatch: JsonPatch, options?: PatchOptions): void`
+Applies a patch in place and returns the inverse patch that undoes it. On failure the target is restored and the error rethrown.
 
-Applies an inverse patch to undo changes, modifying the target in place.
+Options (`InversePatchOptions`): `PatchOptions` plus `batchArrayOps` (default `true` — set `false` for an RFC 6902-pure inverse) and `validateInverse` (default `false`).
 
-#### `createInversePatch<T>(prePatchObj: T, patch: JsonPatch, options?: InversePatchOptions): JsonPatch`
+### `createInversePatch(prePatchObj, patch, options?): JsonPatch`
 
-Creates an inverse patch from the original object and a forward patch.
+Computes the inverse patch without modifying `prePatchObj`.
 
-#### `validatePatch(patch: JsonPatch): void`
+### `applyInversePatch(target, inversePatch, options?): void`
 
-Validates a JSON Patch for RFC 6902 compliance and internal consistency. Throws an error if the patch is invalid.
+Applies an inverse patch in place (alias for applying it with `applyPatch`).
 
-#### `measurePerformance<T>(operation: () => T, options?: PerformanceOptions): PerformanceResult<T>`
+### `validatePatch(patch): void`
 
-Measures the performance of patch operations, providing detailed metrics for optimization.
+Validates RFC 6902 structure (plus the batch extension's invariants: `count` only on `add`/`remove`, positive integer, and `value.length === count` for batch adds). Throws `PatchError` on the first invalid operation.
 
-#### `debugPatch(patch: JsonPatch, options?: DebugOptions): DebugInfo`
+### Utilities
 
-Provides detailed debugging information about a patch, including operation analysis and potential issues.
+All exported from the package root:
+
+- `expandArrayOperations(patch)` — convert batch extension operations into plain RFC 6902 operations
+- `escapePointerSegment` / `unescapePointerSegment` / `parsePointer` / `buildPointer` / `getValueByPointer` — RFC 6901 JSON Pointer helpers
+- `deepEqual(a, b)` / `deepClone(value)` — the same structural equality/cloning used internally
+- `measurePerformance(operation, options?)` — timing/memory metrics
+- `debugPatch(patch, options?)` — static patch analysis
+
+## RFC 6902 conformance
+
+The apply engine is tested one-to-one against RFC 6902 Appendix A (A.1–A.16), the RFC 6901 example document (all special-key pointers), strict array-index syntax (no leading zeros, no `-` for reads/removes), and error semantics (missing parents, out-of-bounds indices, `move` into own child, failed `test`). Patches generated with default options contain only standard operations.
+
+Additional hardening beyond the RFC:
+
+- `__proto__` / prototype-chain keys never pollute `Object.prototype`; inherited properties are never read through pointers
+- Circular references are rejected up front with `CIRCULAR_REFERENCE`
+- Document depth is bounded (`maxDepth`) to protect against stack exhaustion
 
 ## Development
 
 ```bash
-# Install dependencies
-npm install
+pnpm install
 
-# Run tests
-npm test
-
-# Run tests with coverage
-npm run test:coverage
-
-# Build
-npm run build
-
-# Lint
-npm run lint
-
-# Format
-npm run format
+pnpm test           # run tests (vitest)
+pnpm test:coverage  # run tests with coverage
+pnpm build          # build dist/esm + dist/cjs
+pnpm lint           # eslint
+pnpm format         # prettier
 ```
 
 ## License
