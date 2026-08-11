@@ -1,8 +1,8 @@
 import { describe, test, expect } from 'vitest';
 
-import { createPatch } from './diff';
-import { PatchError } from './errors';
-import { JsonPatchOperation } from './types';
+import { createPatch } from './diff.js';
+import { PatchError } from './errors.js';
+import { JsonPatchOperation } from './types.js';
 
 interface MoveOperation extends Omit<JsonPatchOperation, 'op'> {
   op: 'move';
@@ -26,27 +26,46 @@ function isReplaceOp(op: JsonPatchOperation): op is ReplaceOperation {
 
 describe('createPatch', () => {
   test('handles primitive value changes', () => {
+    // '' is the document root pointer per RFC 6901
     expect(createPatch({ oldObj: 1, newObj: 2 })).toEqual([
-      { op: 'replace', path: '/', value: 2 },
+      { op: 'replace', path: '', value: 2 },
     ]);
     expect(createPatch({ oldObj: 'old', newObj: 'new' })).toEqual([
-      { op: 'replace', path: '/', value: 'new' },
+      { op: 'replace', path: '', value: 'new' },
     ]);
     expect(createPatch({ oldObj: true, newObj: false })).toEqual([
-      { op: 'replace', path: '/', value: false },
+      { op: 'replace', path: '', value: false },
     ]);
   });
 
   test('handles null and undefined', () => {
     expect(createPatch({ oldObj: null, newObj: 1 })).toEqual([
-      { op: 'replace', path: '/', value: 1 },
+      { op: 'replace', path: '', value: 1 },
     ]);
     expect(createPatch({ oldObj: undefined, newObj: 1 })).toEqual([
-      { op: 'add', path: '/', value: 1 },
+      { op: 'add', path: '', value: 1 },
     ]);
     expect(createPatch({ oldObj: 1, newObj: undefined })).toEqual([
-      { op: 'remove', path: '/' },
+      { op: 'remove', path: '' },
     ]);
+  });
+
+  test('handles container type changes with a whole replace', () => {
+    expect(createPatch({ oldObj: [1, 2], newObj: { a: 1 } })).toEqual([
+      { op: 'replace', path: '', value: { a: 1 } },
+    ]);
+    expect(
+      createPatch({ oldObj: { x: [1, 2] }, newObj: { x: { a: 1 } } })
+    ).toEqual([{ op: 'replace', path: '/x', value: { a: 1 } }]);
+  });
+
+  test('returns an empty patch for deep-equal arrays of objects', () => {
+    expect(
+      createPatch({
+        oldObj: [{ a: 1 }, { b: 2 }],
+        newObj: [{ a: 1 }, { b: 2 }],
+      })
+    ).toEqual([]);
   });
 
   test('handles flat object changes', () => {

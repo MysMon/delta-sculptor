@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
-import { JsonPatch } from './types';
+import { JsonPatch } from './types.js';
 
-import { DeltaSculptor } from './index';
+import { DeltaSculptor } from './index.js';
 
 describe('DeltaSculptor', () => {
   describe('validatePatch', () => {
@@ -56,12 +56,24 @@ describe('DeltaSculptor', () => {
       const obj = { arr: [1, 2, 3] };
       const patch: JsonPatch = [
         { op: 'remove', path: '/arr/1', count: 2 },
-        { op: 'add', path: '/arr/-', value: [4, 5] },
+        // Batch insert must be marked with 'count'
+        { op: 'add', path: '/arr/-', value: [4, 5], count: 2 },
       ];
 
       const result = DeltaSculptor.tryApplyPatch(obj, patch);
       expect(result.success).toBe(true);
       expect(result.result.arr).toEqual([1, 4, 5]);
+    });
+
+    it('adds an array value as a single element per RFC 6902', () => {
+      const obj = { arr: [1, 2, 3] };
+      const patch: JsonPatch = [
+        { op: 'add', path: '/arr/-', value: [4, 5] }, // no count: plain add
+      ];
+
+      const result = DeltaSculptor.tryApplyPatch(obj, patch);
+      expect(result.success).toBe(true);
+      expect(result.result.arr).toEqual([1, 2, 3, [4, 5]]);
     });
   });
 

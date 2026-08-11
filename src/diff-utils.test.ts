@@ -1,8 +1,11 @@
 import { describe, test, expect } from 'vitest';
 
-import { generateArrayOperations, batchArrayOperations } from './array-utils';
-import { diffArrayWithLCS, diffArraySimple } from './diff-utils';
-import { PatchError } from './errors';
+import {
+  generateArrayOperations,
+  batchArrayOperations,
+} from './array-utils.js';
+import { diffArrayWithLCS, diffArraySimple } from './diff-utils.js';
+import { PatchError } from './errors.js';
 
 describe('diffArrayWithLCS', () => {
   test('detects basic array changes', () => {

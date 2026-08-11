@@ -5,8 +5,8 @@ import {
   DebugOptions,
   analyzeComplexity,
   validatePatchPaths,
-} from './debug';
-import { JsonPatch } from './types';
+} from './debug.js';
+import { JsonPatch } from './types.js';
 
 describe('Debug Utilities', () => {
   describe('debugPatch', () => {

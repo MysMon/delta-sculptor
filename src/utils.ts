@@ -1,5 +1,5 @@
-import { PatchError, PatchErrorCode } from './errors';
-import { JsonPointer } from './types';
+import { PatchError, PatchErrorCode } from './errors.js';
+import { JsonPointer } from './types.js';
 
 /**
  * Escapes a JSON Pointer segment according to RFC 6901
@@ -16,10 +16,11 @@ export function unescapePointerSegment(segment: string): string {
 }
 
 /**
- * Builds a JSON Pointer from segments
+ * Builds a JSON Pointer from segments.
+ * An empty segment list yields the root pointer '' (RFC 6901).
  */
 export function buildPointer(segments: string[]): JsonPointer {
-  if (segments.length === 0) return '/';
+  if (segments.length === 0) return '';
   return '/' + segments.map(escapePointerSegment).join('/');
 }
 
@@ -31,16 +32,15 @@ const maxCacheSize = 1000;
  * Parses a JSON Pointer into segments with caching
  */
 export function parsePointer(pointer: string): string[] {
-  // Check cache first
+  // Callers may mutate the returned array, so cached entries are handed
+  // out as copies — a shared array would poison later lookups.
   const cached = pointerParseCache.get(pointer);
   if (cached) {
-    return cached;
+    return cached.slice();
   }
 
   if (pointer === '') {
-    const result: string[] = [];
-    pointerParseCache.set(pointer, result);
-    return result;
+    return [];
   }
   if (!pointer.startsWith('/')) {
     throw new PatchError(
@@ -54,6 +54,7 @@ export function parsePointer(pointer: string): string[] {
   // Cache the result if cache isn't too large
   if (pointerParseCache.size < maxCacheSize) {
     pointerParseCache.set(pointer, result);
+    return result.slice();
   }
 
   return result;
@@ -64,7 +65,8 @@ export function parsePointer(pointer: string): string[] {
  */
 export function isArrayPath(path: string): boolean {
   // Array paths end with a number or '-'
-  const lastSegment = parsePointer(path).pop();
+  const segments = parsePointer(path);
+  const lastSegment = segments[segments.length - 1];
   return lastSegment === '-' || /^\d+$/.test(lastSegment ?? '');
 }
 
@@ -299,6 +301,10 @@ function fastDeepEqual(a: any, b: any): boolean | null {
   // Fast path for identical references
   if (a === b) return true;
 
+  // NaN is considered equal to NaN (SameValueZero semantics), so
+  // diffing identical not-a-number values emits no operation
+  if (Number.isNaN(a) && Number.isNaN(b)) return true;
+
   // Fast path for null/undefined
   if (a == null || b == null) return a === b;
 
@@ -310,9 +316,12 @@ function fastDeepEqual(a: any, b: any): boolean | null {
   // Fast path for primitives
   if (typeA !== 'object') return false;
 
+  // An array never equals a plain object (even with matching keys)
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+
   // Fast path for array length check
   if (Array.isArray(a)) {
-    if (!Array.isArray(b) || a.length !== b.length) return false;
+    if (a.length !== b.length) return false;
     // Let full comparison handle array contents
     return null;
   }

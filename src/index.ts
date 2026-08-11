@@ -1,25 +1,29 @@
-import { debugPatch, DebugOptions, DebugInfo } from './debug';
-import { createPatch, CreateDiffOptions } from './diff';
-import { createInversePatch, applyPatchWithInverse } from './inverse';
+import { debugPatch, DebugOptions, DebugInfo } from './debug.js';
+import {
+  createPatch as createPatchInternal,
+  CreateDiffOptions,
+} from './diff.js';
+import { PatchError, PatchErrorCode } from './errors.js';
+import { createInversePatch, applyPatchWithInverse } from './inverse.js';
 import {
   applyPatch,
   applyPatchImmutable,
   applyPatchWithRollback,
   PatchOptions,
-} from './patch';
+} from './patch.js';
 import {
   measurePerformance,
   PerformanceOptions,
   PerformanceResult,
-} from './performance';
+} from './performance.js';
 import {
   JsonPatch,
   JsonPatchOperation,
   PatchResult,
   PatchStatus,
   Patchable,
-} from './types';
-import { validatePatch } from './validate';
+} from './types.js';
+import { validatePatch } from './validate.js';
 
 /**
  * Options for creating inverse patches
@@ -29,20 +33,6 @@ export interface InversePatchOptions extends PatchOptions {
    * Whether to validate the inverse patch before returning
    */
   validateInverse?: boolean;
-}
-
-/**
- * Result of applying a patch operation
- */
-export interface PatchApplyResult<T = any> {
-  /** The resulting object after applying the patch */
-  result: T;
-  /** Whether the patch was applied successfully */
-  success: boolean;
-  /** The inverse patch that can undo the changes, if available */
-  inverse?: JsonPatch;
-  /** Any validation or application errors that occurred */
-  error?: Error;
 }
 
 export {
@@ -57,7 +47,70 @@ export {
   PerformanceResult,
   DebugOptions,
   DebugInfo,
+  PatchError,
+  PatchErrorCode,
 };
+
+// Functional API — every DeltaSculptor static method is also available
+// as a standalone, tree-shakeable function.
+export {
+  applyPatch,
+  applyPatchImmutable,
+  applyPatchWithRollback,
+  applyPatchWithInverse,
+  createInversePatch,
+  validatePatch,
+  debugPatch,
+  measurePerformance,
+};
+
+// Utility exports
+export { expandArrayOperations } from './array-utils.js';
+export {
+  escapePointerSegment,
+  unescapePointerSegment,
+  parsePointer,
+  buildPointer,
+  getValueByPointer,
+  deepEqual,
+} from './utils.js';
+export { deepClone } from './validate.js';
+
+/**
+ * Applies an inverse patch to undo changes, modifying the target in
+ * place. Standalone form of DeltaSculptor.applyInversePatch.
+ */
+export function applyInversePatch<T extends Patchable>(
+  target: T,
+  inversePatch: JsonPatch,
+  options?: PatchOptions
+): void {
+  applyPatch(target, inversePatch, options);
+}
+
+/**
+ * Safely validates and applies a patch, returning a result object.
+ * Standalone form of DeltaSculptor.tryApplyPatch.
+ */
+export function tryApplyPatch<T extends Patchable>(
+  target: T,
+  patch: JsonPatch,
+  options?: PatchOptions
+): PatchResult<T> {
+  return DeltaSculptor.tryApplyPatch(target, patch, options);
+}
+
+/**
+ * Creates a JSON Patch that transforms oldObj into newObj.
+ * Standalone form of DeltaSculptor.createPatch.
+ */
+export function createPatch<T extends Patchable>(
+  oldObj: T,
+  newObj: T,
+  options: CreateDiffOptions = {}
+): JsonPatch {
+  return DeltaSculptor.createPatch(oldObj, newObj, options);
+}
 
 /**
  * Main class for JSON patch operations with enhanced functionality
@@ -120,12 +173,14 @@ export class DeltaSculptor {
     newObj: T,
     options: CreateDiffOptions = {}
   ): JsonPatch {
+    // RFC 6902-compliant output by default: batch (extension) operations
+    // are strictly opt-in via batchArrayOps
     const defaultOptions = {
       detectMove: false,
-      batchArrayOps: true,
+      batchArrayOps: false,
       maxDepth: 50,
     };
-    return createPatch({
+    return createPatchInternal({
       oldObj,
       newObj,
       params: { ...defaultOptions, ...options },

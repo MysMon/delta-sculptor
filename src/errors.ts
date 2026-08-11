@@ -15,14 +15,26 @@ export enum PatchErrorCode {
 }
 
 export class PatchError extends Error {
+  /**
+   * The original error this one wraps, when the failure originated outside of
+   * the patch machinery. Assigned explicitly rather than through the ES2022
+   * `new Error(message, { cause })` options bag, which the ES2020 build
+   * target does not support.
+   */
+  public readonly cause?: unknown;
+
   constructor(
     public readonly code: PatchErrorCode,
     message: string,
     public readonly path?: string,
-    public readonly operation?: string
+    public readonly operation?: string,
+    cause?: unknown
   ) {
     super(message);
     this.name = 'PatchError';
+    if (cause !== undefined) {
+      this.cause = cause;
+    }
     Object.setPrototypeOf(this, PatchError.prototype);
   }
 

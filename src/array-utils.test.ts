@@ -10,8 +10,8 @@ import {
   isArrayPath,
   getArrayBasePath,
   expandArrayOperations,
-} from './array-utils';
-import { PatchError } from './errors';
+} from './array-utils.js';
+import { PatchError } from './errors.js';
 
 describe('validateArrayIndex', () => {
   test('validates valid indices', () => {
@@ -93,13 +93,23 @@ describe('expandArrayOperations', () => {
   });
 
   test('expands batch add operations', () => {
-    const patch = [{ op: 'add' as const, path: '/0', value: ['a', 'b'] }];
+    const patch = [
+      { op: 'add' as const, path: '/0', value: ['a', 'b'], count: 2 },
+    ];
 
     const expanded = expandArrayOperations(patch);
     expect(expanded).toEqual([
       { op: 'add', path: '/0', value: 'a' },
       { op: 'add', path: '/1', value: 'b' },
     ]);
+  });
+
+  test('does not expand a plain add whose value is an array', () => {
+    const patch = [{ op: 'add' as const, path: '/0', value: ['a', 'b'] }];
+
+    // Without the 'count' marker this is a standard RFC 6902 add that
+    // inserts the array itself as one element
+    expect(expandArrayOperations(patch)).toEqual(patch);
   });
 
   test('preserves non-batch operations', () => {
@@ -140,7 +150,7 @@ describe('batchArrayOperations', () => {
       generateArrayOperations([], ['a', 'b', 'c'])
     );
     expect(operations).toEqual([
-      { op: 'add', path: '/0', value: ['a', 'b', 'c'] },
+      { op: 'add', path: '/0', value: ['a', 'b', 'c'], count: 3 },
     ]);
   });
 
@@ -166,10 +176,31 @@ describe('generateArrayOperations', () => {
     const newArr = ['a', 'd', 'c'];
 
     const patch = batchArrayOperations(generateArrayOperations(oldArr, newArr));
-    expect(patch).toEqual([
-      { op: 'remove', path: '/1' },
-      { op: 'add', path: '/1', value: 'd' },
-    ]);
+
+    // Applying the generated patch reproduces the target array
+    const result: unknown[] = [...oldArr];
+    patch.forEach(op => {
+      const index = parseInt(op.path.slice(1), 10);
+      switch (op.op) {
+        case 'move': {
+          const fromIndex = parseInt((op.from as string).slice(1), 10);
+          const [value] = result.splice(fromIndex, 1);
+          result.splice(index, 0, value);
+          break;
+        }
+        case 'remove':
+          result.splice(index, typeof op.count === 'number' ? op.count : 1);
+          break;
+        case 'add':
+          if (typeof op.count === 'number' && Array.isArray(op.value)) {
+            result.splice(index, 0, ...op.value);
+          } else {
+            result.splice(index, 0, op.value);
+          }
+          break;
+      }
+    });
+    expect(result).toEqual(newArr);
   });
 
   test('detects move operations', () => {

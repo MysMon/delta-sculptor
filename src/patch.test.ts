@@ -1,13 +1,13 @@
 import { describe, test, expect } from 'vitest';
 
-import { PatchError } from './errors';
+import { PatchError, PatchErrorCode } from './errors.js';
 import {
   applyPatch,
   applyPatchImmutable,
   applyPatchWithRollback,
   applyOperation,
-} from './patch';
-import { JsonPatch } from './types';
+} from './patch.js';
+import { JsonPatch, JsonPatchOperation } from './types.js';
 
 describe('applyOperation', () => {
   test('applies add operation', () => {
@@ -64,16 +64,16 @@ describe('applyOperation', () => {
   });
 
   test('validates json pointer format', () => {
-    const obj = { a: 1 };
+    const obj: Record<string, any> = { a: 1 };
     // Missing leading slash
     expect(() =>
       applyOperation(obj, { op: 'add', path: 'invalid', value: 2 })
     ).toThrow(PatchError);
-    // Invalid encoding
-    expect(() =>
-      applyOperation(obj, { op: 'add', path: '/foo%', value: 2 })
-    ).toThrow(PatchError);
-    // Invalid token
+    // '%' is a legal character in a JSON Pointer (RFC 6901 restricts it
+    // only in the URI fragment representation)
+    applyOperation(obj, { op: 'add', path: '/foo%', value: 2 });
+    expect(obj['foo%']).toBe(2);
+    // Invalid escape token
     expect(() =>
       applyOperation(obj, { op: 'add', path: '/foo/~x', value: 2 })
     ).toThrow(PatchError);
@@ -391,5 +391,62 @@ describe('applyPatchWithRollback', () => {
     expect(() => applyPatchWithRollback(obj, patch)).toThrow(PatchError);
     expect(obj.deep.nested.value).toBe(1); // Original value restored
     expect(obj.deep.nested.arr).toEqual([1, 2, 3]); // Array unchanged
+  });
+});
+
+describe('error cause propagation', () => {
+  function captureError(run: () => void): unknown {
+    try {
+      run();
+    } catch (error) {
+      return error;
+    }
+    throw new Error('Expected the operation to throw');
+  }
+
+  test('keeps the original error thrown by a value getter as cause', () => {
+    const original = new TypeError('value getter exploded');
+    const op = {
+      op: 'add',
+      path: '/a',
+      get value(): never {
+        throw original;
+      },
+    } as unknown as JsonPatchOperation;
+
+    const thrown = captureError(() => applyOperation({}, op));
+
+    expect(thrown).toBeInstanceOf(PatchError);
+    const error = thrown as PatchError;
+    expect(error.code).toBe(PatchErrorCode.INTERNAL_ERROR);
+    expect(error.message).toContain('value getter exploded');
+    expect(error.cause).toBe(original);
+    expect(error.cause).toBeInstanceOf(TypeError);
+  });
+
+  test('keeps the cause when the getter is nested inside the value', () => {
+    const original = new TypeError('nested getter exploded');
+    const value = {
+      get boom(): never {
+        throw original;
+      },
+    };
+    const obj = { a: 1 };
+
+    const thrown = captureError(() =>
+      applyPatch(obj, [{ op: 'add', path: '/b', value }])
+    );
+
+    expect(thrown).toBeInstanceOf(PatchError);
+    expect((thrown as PatchError).cause).toBe(original);
+  });
+
+  test('leaves cause undefined for errors raised by the patch itself', () => {
+    const thrown = captureError(() =>
+      applyPatch({ a: 1 }, [{ op: 'remove', path: '/missing' }])
+    );
+
+    expect(thrown).toBeInstanceOf(PatchError);
+    expect((thrown as PatchError).cause).toBeUndefined();
   });
 });
